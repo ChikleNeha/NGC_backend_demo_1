@@ -93,3 +93,18 @@ def test_migration_is_reversible(config: Config, database_url: str) -> None:
     tables = run_sql(database_url, "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     assert set(tables) <= {"alembic_version"}
     command.upgrade(config, "head")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO sessions (session_id, subject_type, subject_id, token_hash, expires_at,"
+        " idle_expires_at, remember) VALUES ('s1', 'citizen', 'c1', 'h', now(), now(), 1)",
+        "INSERT INTO staff_users (staff_id, email_hash, email_enc, email_key_id, role)"
+        " VALUES ('u1', 'h', decode('00', 'hex'), 'v1', 'citizen')",
+    ],
+    ids=["remember_without_device", "unknown_staff_role"],
+)
+def test_identity_constraints(config: Config, database_url: str, sql: str) -> None:
+    with pytest.raises(IntegrityError):
+        run_sql(database_url, sql)

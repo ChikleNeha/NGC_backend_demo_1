@@ -1,9 +1,23 @@
 from app.db.base import Base
-from app.db.models import Category, Department
+from app.db.models import Category, Department, StaffUser
 
 
-def test_only_reference_tables_are_registered() -> None:
-    assert set(Base.metadata.tables) == {"departments", "categories"}
+def test_only_expected_tables_are_registered() -> None:
+    assert set(Base.metadata.tables) == {
+        "departments",
+        "categories",
+        "citizens",
+        "staff_users",
+        "staff_departments",
+        "otp_challenges",
+        "sessions",
+    }
+
+
+def test_staff_email_is_not_stored_in_plain_text() -> None:
+    columns = set(StaffUser.__table__.columns.keys())
+    assert "email" not in columns
+    assert {"email_hash", "email_enc", "email_key_id"} <= columns
 
 
 def test_departments_has_dataset_guide_columns() -> None:

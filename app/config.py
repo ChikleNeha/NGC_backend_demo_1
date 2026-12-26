@@ -23,8 +23,8 @@ class Environment(StrEnum):
 CsvList = Annotated[list[str], NoDecode]
 
 
-def _field_keys(raw: str) -> list[bytes]:
-    """Parse 'key_id:base64,key_id:base64'. Errors never contain key material."""
+def parse_field_keys(raw: str) -> dict[str, bytes]:
+    """Parse 'key_id:base64,key_id:base64', keeping order. Errors never contain key material."""
     keys: dict[str, bytes] = {}
     for entry in raw.split(","):
         key_id, separator, encoded = entry.strip().partition(":")
@@ -39,7 +39,7 @@ def _field_keys(raw: str) -> list[bytes]:
         if len(key) != FIELD_KEY_BYTES:
             raise ValueError(f"each key must decode to {FIELD_KEY_BYTES} bytes")
         keys[key_id] = key
-    return list(keys.values())
+    return keys
 
 
 class Settings(BaseSettings):
@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     internal_token_secret: SecretStr
     staff_email_domains: CsvList
     otp_test_mode: bool = False
+    otp_allowed_prefixes: CsvList = ["+91"]
+    otp_daily_budget: int = 1000
 
     # LLM (optional until the provider layer)
     llm_provider_order: CsvList | None = None
@@ -111,14 +113,20 @@ class Settings(BaseSettings):
     area_status_enabled: bool = False
     semantic_cache_enabled: bool = False
 
-    @field_validator("cors_origins", "staff_email_domains", "llm_provider_order", mode="before")
+    @field_validator(
+        "cors_origins",
+        "staff_email_domains",
+        "llm_provider_order",
+        "otp_allowed_prefixes",
+        mode="before",
+    )
     @classmethod
     def split_csv(cls, value: object) -> object:
         if isinstance(value, str):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
-    @field_validator("cors_origins", "staff_email_domains")
+    @field_validator("cors_origins", "staff_email_domains", "otp_allowed_prefixes")
     @classmethod
     def not_empty(cls, value: list[str]) -> list[str]:
         if not value:
@@ -128,7 +136,7 @@ class Settings(BaseSettings):
     @field_validator("field_encryption_keys")
     @classmethod
     def valid_field_keys(cls, value: SecretStr) -> SecretStr:
-        _field_keys(value.get_secret_value())
+        parse_field_keys(value.get_secret_value())
         return value
 
     @model_validator(mode="after")
@@ -158,7 +166,8 @@ class Settings(BaseSettings):
 
         # A key made of one repeated byte is a placeholder.
         if any(
-            len(set(k)) == 1 for k in _field_keys(self.field_encryption_keys.get_secret_value())
+            len(set(k)) == 1
+            for k in parse_field_keys(self.field_encryption_keys.get_secret_value()).values()
         ):
             problems.append("FIELD_ENCRYPTION_KEYS contains a placeholder key")
 
