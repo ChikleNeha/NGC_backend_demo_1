@@ -2,9 +2,8 @@
 
 import logging
 import sys
-from typing import Any, TextIO
+from typing import TextIO
 
-import orjson
 import structlog
 from structlog.typing import Processor
 
@@ -12,10 +11,6 @@ from app.observability.masking import mask_event
 
 # These install their own handlers, which would skip masking.
 SERVER_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "gunicorn.error", "gunicorn.access")
-
-
-def _dumps(value: Any, **kwargs: Any) -> str:
-    return orjson.dumps(value, default=kwargs.get("default")).decode()
 
 
 def configure_logging(level: int = logging.INFO, stream: TextIO | None = None) -> None:
@@ -32,7 +27,9 @@ def configure_logging(level: int = logging.INFO, stream: TextIO | None = None) -
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             structlog.processors.format_exc_info,  # before masking, so tracebacks are masked
             mask_event,
-            structlog.processors.JSONRenderer(serializer=_dumps),
+            structlog.processors.JSONRenderer(
+                ensure_ascii=False
+            ),  # keeps Marathi and Hindi readable,
         ],
     )
     handler = logging.StreamHandler(stream or sys.stdout)
