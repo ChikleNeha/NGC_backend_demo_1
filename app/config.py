@@ -1,0 +1,172 @@
+"""Typed settings (spec 18.2). Startup fails on a missing or unsafe value."""
+
+import base64
+import binascii
+from enum import StrEnum
+from functools import lru_cache
+from typing import Annotated, Self
+
+from pydantic import SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+MIN_SECRET_LENGTH = 32
+FIELD_KEY_BYTES = 32
+PLACEHOLDER_MARKERS = ("changeme", "change-me", "change_me", "placeholder", "example")
+
+
+class Environment(StrEnum):
+    LOCAL = "local"
+    STAGING = "staging"
+    PRODUCTION = "production"
+
+
+CsvList = Annotated[list[str], NoDecode]
+
+
+def _field_keys(raw: str) -> list[bytes]:
+    """Parse 'key_id:base64,key_id:base64'. Errors never contain key material."""
+    keys: dict[str, bytes] = {}
+    for entry in raw.split(","):
+        key_id, separator, encoded = entry.strip().partition(":")
+        if not (key_id and separator):
+            raise ValueError("each entry must look like key_id:base64")
+        if key_id in keys:
+            raise ValueError("key ids must be unique")
+        try:
+            key = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("a key is not valid base64") from None
+        if len(key) != FIELD_KEY_BYTES:
+            raise ValueError(f"each key must decode to {FIELD_KEY_BYTES} bytes")
+        keys[key_id] = key
+    return list(keys.values())
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_ignore_empty=True,  # a blank value counts as missing
+        extra="ignore",
+        frozen=True,
+        hide_input_in_errors=True,  # keeps secrets out of startup errors
+    )
+
+    # Core
+    env: Environment
+    api_base_url: str
+    cors_origins: CsvList
+    cookie_domain: str
+
+    # Data
+    database_url: SecretStr
+    migration_database_url: SecretStr
+    redis_broker_url: SecretStr
+    redis_cache_url: SecretStr
+
+    # Security
+    session_secret: SecretStr
+    otp_hmac_secret: SecretStr
+    phone_pepper: SecretStr
+    field_encryption_keys: SecretStr
+    internal_token_secret: SecretStr
+    staff_email_domains: CsvList
+    otp_test_mode: bool = False
+
+    # LLM (optional until the provider layer)
+    llm_provider_order: CsvList | None = None
+    nim_api_key: SecretStr | None = None
+    nim_base_url: str | None = None
+    openrouter_api_key: SecretStr | None = None
+    ollama_base_url: str | None = None
+    ollama_model: str | None = None
+    model_fast: str | None = None
+    model_standard: str | None = None
+    model_deep: str | None = None
+    model_embed: str | None = None
+    embed_dim: int | None = None
+    openrouter_model_fast: str | None = None
+    openrouter_model_standard: str | None = None
+    openrouter_model_deep: str | None = None
+    daily_spend_cap: float | None = None
+
+    # Storage
+    s3_endpoint: str | None = None
+    s3_bucket: str | None = None
+    s3_access_key: SecretStr | None = None
+    s3_secret_key: SecretStr | None = None
+
+    # Integrations
+    sms_adapter: str | None = None
+    smtp_url: SecretStr | None = None
+    n8n_base_url: str | None = None
+    webhook_signing_secret: SecretStr | None = None
+
+    # Observability
+    langfuse_host: str | None = None
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    otel_exporter_otlp_endpoint: str | None = None
+
+    # Flags
+    area_status_enabled: bool = False
+    semantic_cache_enabled: bool = False
+
+    @field_validator("cors_origins", "staff_email_domains", "llm_provider_order", mode="before")
+    @classmethod
+    def split_csv(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("cors_origins", "staff_email_domains")
+    @classmethod
+    def not_empty(cls, value: list[str]) -> list[str]:
+        if not value:
+            raise ValueError("needs at least one value")
+        return value
+
+    @field_validator("field_encryption_keys")
+    @classmethod
+    def valid_field_keys(cls, value: SecretStr) -> SecretStr:
+        _field_keys(value.get_secret_value())
+        return value
+
+    @model_validator(mode="after")
+    def reject_unsafe_deployment(self) -> Self:
+        if self.env is Environment.LOCAL:
+            return self
+
+        problems: list[str] = []
+        if self.otp_test_mode:
+            problems.append("OTP_TEST_MODE must be false")
+        if any("*" in origin for origin in self.cors_origins):
+            problems.append("CORS_ORIGINS must not contain a wildcard")
+
+        secrets = {
+            "SESSION_SECRET": self.session_secret,
+            "OTP_HMAC_SECRET": self.otp_hmac_secret,
+            "PHONE_PEPPER": self.phone_pepper,
+            "INTERNAL_TOKEN_SECRET": self.internal_token_secret,
+            "WEBHOOK_SIGNING_SECRET": self.webhook_signing_secret,
+        }
+        for name, secret in secrets.items():
+            if secret is None:
+                continue
+            text = secret.get_secret_value()
+            if len(text) < MIN_SECRET_LENGTH or any(m in text.lower() for m in PLACEHOLDER_MARKERS):
+                problems.append(f"{name} is too short or a placeholder")
+
+        # A key made of one repeated byte is a placeholder.
+        if any(
+            len(set(k)) == 1 for k in _field_keys(self.field_encryption_keys.get_secret_value())
+        ):
+            problems.append("FIELD_ENCRYPTION_KEYS contains a placeholder key")
+
+        if problems:
+            raise ValueError(f"unsafe settings for {self.env}: " + "; ".join(problems))
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
