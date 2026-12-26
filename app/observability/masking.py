@@ -127,7 +127,7 @@ def _mask_mapping(data: dict[object, object] | EventDict) -> dict[str, object]:
                 result[name] = value
             else:
                 result[mask_text(name)] = _mask_field(name, value)
-        except Exception:  # noqa: S112 - fail closed: the field is dropped
+        except Exception:  # noqa: S112 - fail closed: the field is dropped  # nosec B112
             continue
     return result
 
