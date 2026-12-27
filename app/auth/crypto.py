@@ -37,6 +37,10 @@ def keyed_hash(secret: SecretStr, purpose: str, value: str) -> str:
     return hmac.new(secret.get_secret_value().encode(), message, hashlib.sha256).hexdigest()
 
 
+def email_hash(pepper: SecretStr, email: str) -> str:
+    return keyed_hash(pepper, "email", email.strip().lower())
+
+
 def new_otp_code() -> str:
     return f"{secrets.randbelow(10**OTP_DIGITS):0{OTP_DIGITS}d}"
 

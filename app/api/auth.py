@@ -18,12 +18,15 @@ from app.api.deps import (
 )
 from app.api.errors import AppError, ErrorCode
 from app.auth.crypto import csrf_token
+from app.auth.invitations import InvitationService
 from app.auth.otp import CITIZEN_MINUTES, STAFF_MINUTES, OtpRequested
 from app.auth.permissions import permissions_for
+from app.auth.rate_limit import Rule
 from app.auth.sessions import IssuedSession, Principal
 from app.config import Settings
 
 TRANSPORT_HEADER = "X-Session-Transport"
+ACCEPT_IP = Rule("accept_invitation_ip", 10, 600)
 
 
 def no_store(response: Response) -> None:
@@ -62,6 +65,10 @@ class StaffVerify(Body):
     challenge_id: ChallengeId
     email: Email
     code: Code
+
+
+class AcceptInvitation(Body):
+    token: str = Field(min_length=20, max_length=100)
 
 
 class StepUp(Body):
@@ -209,6 +216,14 @@ async def staff_verify(
         "staff", staff_id, device_id=device_id(request), transport=_transport(request)
     )
     return _session_out(issued, response, auth)
+
+
+@router.post("/staff/accept_invitation", status_code=204)
+async def accept_invitation(body: AcceptInvitation, request: Request, auth: Auth) -> None:
+    decision = await auth.limiter.hit([(ACCEPT_IP, auth.otp.client_hash("ip", client_ip(request)))])
+    decision.raise_if_blocked()
+    service: InvitationService = request.app.state.invitations
+    await service.accept(body.token)
 
 
 @router.post("/step_up")

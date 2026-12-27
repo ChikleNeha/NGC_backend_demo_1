@@ -103,3 +103,28 @@ class AuthSession(Base):
     step_up_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     transport: Mapped[str] = mapped_column(Text, server_default=text("'cookie'"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+
+
+class StaffInvitation(Base):
+    __tablename__ = "staff_invitations"
+    __table_args__ = (
+        CheckConstraint("role IN ('officer','admin')", name="ck_staff_invitations_role"),
+        CheckConstraint(
+            "role = 'admin' OR department_id IS NOT NULL",
+            name="ck_staff_invitations_officer_department",
+        ),
+        Index("ix_staff_invitations_email_hash", "email_hash"),
+        Index("ix_staff_invitations_department_id", "department_id"),
+        Index("ix_staff_invitations_invited_by", "invited_by"),
+    )
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    email_hash: Mapped[str] = mapped_column(Text)
+    email_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    email_key_id: Mapped[str] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(Text)
+    department_id: Mapped[str | None] = mapped_column(Text, ForeignKey("departments.department_id"))
+    token_hash: Mapped[str] = mapped_column(Text, unique=True)
+    invited_by: Mapped[str] = mapped_column(Text, ForeignKey("staff_users.staff_id"))
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP)
+    accepted_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
