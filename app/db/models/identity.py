@@ -87,8 +87,8 @@ class AuthSession(Base):
     __table_args__ = (
         CheckConstraint("subject_type IN ('citizen','staff')"),
         CheckConstraint("remember = 0 OR device_hash IS NOT NULL"),
-        Index("ix_sessions_subject", "subject_type", "subject_id"),
         CheckConstraint("transport IN ('cookie','bearer')", name="ck_sessions_transport"),
+        Index("ix_sessions_subject", "subject_type", "subject_id"),
     )
 
     session_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -101,5 +101,5 @@ class AuthSession(Base):
     device_hash: Mapped[str | None] = mapped_column(Text)
     remember: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     step_up_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
-    created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     transport: Mapped[str] = mapped_column(Text, server_default=text("'cookie'"))
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())

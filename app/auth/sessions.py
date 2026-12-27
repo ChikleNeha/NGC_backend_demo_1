@@ -64,11 +64,7 @@ class SessionService:
         self._redis = redis
         self._settings = settings
 
-    def _device_hash(
-        self,
-        device_id: str,
-        transport: str = "cookie",
-    ) -> str:
+    def _device_hash(self, device_id: str) -> str:
         return keyed_hash(self._settings.session_secret, "device", device_id)
 
     async def create(
@@ -98,16 +94,12 @@ class SessionService:
                     idle_expires_at=now + idle,
                     device_hash=self._device_hash(device_id) if device_id else None,
                     remember=int(remember),
+                    transport=transport,
                 )
             )
-        return IssuedSession(token, session_id, now + absolute, remember)
+        return IssuedSession(token, session_id, now + absolute, remember, transport)
 
-    async def resolve(
-        self,
-        token: str,
-        device_id: str | None,
-        transport: str = "cookie",
-    ) -> Principal:
+    async def resolve(self, token: str, device_id: str | None) -> Principal:
         hashed = token_hash(token)
         principal = await self._cached(hashed) or await self._load(hashed)
         if principal.remember and (
@@ -135,7 +127,9 @@ class SessionService:
         if expires_at is None:
             raise AppError(ErrorCode.UNAUTHENTICATED)
         await self._forget([old_hash])
-        return IssuedSession(replacement, principal.session_id, expires_at, False)
+        return IssuedSession(
+            replacement, principal.session_id, expires_at, False, principal.transport
+        )
 
     async def revoke(self, principal: Principal) -> None:
         await self._revoke(AuthSession.session_id == principal.session_id)
@@ -214,6 +208,7 @@ class SessionService:
                 remember=bool(row.remember),
                 device_hash=row.device_hash,
                 step_up_at=row.step_up_at,
+                transport=row.transport,
             )
             seconds_left = int((row.idle_expires_at - now).total_seconds())
         await self._store(hashed, principal, min(CACHE_SECONDS, seconds_left))

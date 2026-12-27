@@ -70,6 +70,8 @@ async def current_principal(request: Request, response: Response, auth: Auth) ->
             raise AppError(ErrorCode.FORBIDDEN, "The CSRF token is missing or wrong.")
 
     principal = await auth.sessions.resolve(token, device_id(request))
+    if principal.transport != ("cookie" if from_cookie else "bearer"):
+        raise AppError(ErrorCode.UNAUTHENTICATED)
     if request.method == "GET":
         decision = await auth.limiter.hit([(READS, principal.session_id)])
         decision.raise_if_blocked()

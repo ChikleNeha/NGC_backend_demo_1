@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -72,9 +73,10 @@ def test_department_scope() -> None:
 
 class FakeSessions:
     async def resolve(self, token: str, device_id: str | None) -> Principal:
-        if token not in ("citizen", "officer"):
+        role, _, suffix = token.partition("-")
+        if role not in ("citizen", "officer"):
             raise AppError(ErrorCode.UNAUTHENTICATED)
-        return principal(token)
+        return replace(principal(role), transport="cookie" if suffix == "cookie" else "bearer")
 
 
 class FakeLimiter:
@@ -118,8 +120,8 @@ async def test_authentication_and_role(client: AsyncClient) -> None:
 
 
 async def test_cookie_requests_need_csrf(client: AsyncClient) -> None:
-    good = csrf_token(SECRET, "officer")
-    client.cookies.set("cc_session", "officer")
+    good = csrf_token(SECRET, "officer-cookie")
+    client.cookies.set("cc_session", "officer-cookie")
     assert (await client.get("/probe")).status_code == 200
     assert (await client.post("/probe")).status_code == 403
 
