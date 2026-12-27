@@ -4,18 +4,26 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import health
+from app.api import auth, health
+from app.api.deps import CSRF_HEADER, DEVICE_HEADER, AuthServices
 from app.api.errors import register_error_handlers
+from app.auth.crypto import FieldCipher
+from app.auth.delivery import create_email_sender, create_sms_sender
+from app.auth.otp import OtpService
+from app.auth.rate_limit import RateLimiter
+from app.auth.sessions import SessionService
 from app.config import Settings, get_settings
-from app.db.session import create_db_engine
+from app.db.session import create_db_engine, create_session_factory
 from app.observability.logging import configure_logging
-from app.observability.trace import TraceIdMiddleware
+from app.observability.trace import TRACE_HEADER, TraceIdMiddleware
 from app.redis_client import create_redis_client
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings or get_settings()  # fails here on missing or unsafe values
+    email, sms = create_email_sender(config), create_sms_sender(config)
     configure_logging()
 
     @asynccontextmanager
@@ -25,6 +33,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.redis_clients = (
             create_redis_client(config.redis_broker_url),
             create_redis_client(config.redis_cache_url),
+        )
+        db = create_session_factory(app.state.engine)
+        cache = app.state.redis_clients[1]
+        limiter = RateLimiter(cache)
+        app.state.auth = AuthServices(
+            sessions=SessionService(db, cache, config),
+            otp=OtpService(db, limiter, FieldCipher.from_settings(config), email, sms, config),
+            limiter=limiter,
+            settings=config,
         )
         app.state.started = True
         try:
@@ -37,6 +54,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Constellation Civic", lifespan=lifespan)
     app.add_middleware(TraceIdMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[origin for origin in config.cors_origins if "*" not in origin],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept-Language",
+            CSRF_HEADER,
+            DEVICE_HEADER,
+            auth.TRANSPORT_HEADER,
+        ],
+        expose_headers=[
+            TRACE_HEADER,
+            "Retry-After",
+            "RateLimit-Limit",
+            "RateLimit-Remaining",
+            "RateLimit-Reset",
+        ],
+    )
     register_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(auth.router)
     return app

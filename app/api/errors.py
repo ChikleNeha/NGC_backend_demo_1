@@ -53,12 +53,17 @@ class AppError(Exception):
     """Raise for expected failures. `detail` is shown to the client, so keep it free of data."""
 
     def __init__(
-        self, code: ErrorCode, detail: str | None = None, retry_after: int | None = None
+        self,
+        code: ErrorCode,
+        detail: str | None = None,
+        retry_after: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(code.value)
         self.code = code
         self.detail = detail
         self.retry_after = retry_after
+        self.headers = headers
 
 
 def _problem(
@@ -102,7 +107,13 @@ def _field_name(location: tuple[int | str, ...]) -> str:
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def app_error(request: Request, exc: AppError) -> JSONResponse:
-        return _problem(request, exc.code, detail=exc.detail, retry_after=exc.retry_after)
+        return _problem(
+            request,
+            exc.code,
+            detail=exc.detail,
+            retry_after=exc.retry_after,
+            headers=exc.headers,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
