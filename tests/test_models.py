@@ -11,6 +11,7 @@ def test_only_expected_tables_are_registered() -> None:
         "staff_departments",
         "otp_challenges",
         "sessions",
+        "staff_invitations",
     }
 
 

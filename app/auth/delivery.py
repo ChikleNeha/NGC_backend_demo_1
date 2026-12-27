@@ -1,4 +1,4 @@
-"""Sends one time codes. Codes and recipients are never logged."""
+"""Sends one time codes and invitations. Secrets and recipients are never logged."""
 
 import asyncio
 import smtplib
@@ -13,11 +13,15 @@ SMTP_TIMEOUT_SECONDS = 5.0
 
 
 class DeliveryError(Exception):
-    """The code could not be sent. The message never contains data."""
+    """The message could not be sent. The error never contains data."""
 
 
 class EmailSender(Protocol):
     async def send_code(self, to: str, code: str, minutes: int) -> None: ...
+
+
+class InviteSender(Protocol):
+    async def send_invite(self, to: str, token: str, hours: int) -> None: ...
 
 
 class SmsSender(Protocol):
@@ -45,18 +49,30 @@ class SmtpEmailSender:
         self._require_tls = require_tls
 
     async def send_code(self, to: str, code: str, minutes: int) -> None:
-        message = EmailMessage()
-        message["From"] = self._from
-        message["To"] = to
-        message["Subject"] = "Your sign in code"
-        message.set_content(
+        await self._email(
+            to,
+            "Your sign in code",
             f"Your code is {code}. It is valid for {minutes} minutes.\n"
-            "If you did not ask for it, ignore this email."
+            "If you did not ask for it, ignore this email.",
         )
+
+    async def send_invite(self, to: str, token: str, hours: int) -> None:
+        await self._email(
+            to,
+            "Your staff invitation",
+            f"Your invitation code is:\n\n{token}\n\nIt is valid for {hours} hours.",
+        )
+
+    async def _email(self, to: str, subject: str, body: str) -> None:
         try:
+            message = EmailMessage()
+            message["From"] = self._from
+            message["To"] = to
+            message["Subject"] = subject
+            message.set_content(body)
             await asyncio.to_thread(self._send, message)
-        except (OSError, smtplib.SMTPException):
-            # The original error can contain the address, so it is not chained.
+        except Exception:
+            # Any error or its traceback can carry the address or the secret, so none is chained.
             raise DeliveryError("email delivery failed") from None
 
     def _send(self, message: EmailMessage) -> None:
@@ -84,7 +100,7 @@ def create_sms_sender(settings: Settings) -> SmsSender:
     return NoopSmsSender()
 
 
-def create_email_sender(settings: Settings) -> EmailSender:
+def create_email_sender(settings: Settings) -> SmtpEmailSender:
     if settings.smtp_url is None:
         raise ValueError("SMTP_URL is required")
     return SmtpEmailSender(

@@ -6,11 +6,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, health
+from app.api import admin_invitations, auth, health
 from app.api.deps import CSRF_HEADER, DEVICE_HEADER, AuthServices
 from app.api.errors import register_error_handlers
 from app.auth.crypto import FieldCipher
 from app.auth.delivery import create_email_sender, create_sms_sender
+from app.auth.invitations import InvitationService
 from app.auth.otp import OtpService
 from app.auth.rate_limit import RateLimiter
 from app.auth.sessions import SessionService
@@ -42,6 +43,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             otp=OtpService(db, limiter, FieldCipher.from_settings(config), email, sms, config),
             limiter=limiter,
             settings=config,
+        )
+        app.state.invitations = InvitationService(
+            db, FieldCipher.from_settings(config), email, config
         )
         app.state.started = True
         try:
@@ -78,4 +82,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(admin_invitations.router)
     return app

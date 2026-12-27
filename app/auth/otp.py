@@ -14,6 +14,7 @@ from app.api.errors import AppError, ErrorCode
 from app.auth.crypto import (
     FieldCipher,
     constant_time_equals,
+    email_hash,
     keyed_hash,
     new_otp_code,
     new_ulid,
@@ -76,7 +77,7 @@ class OtpService:
         return keyed_hash(self._settings.phone_pepper, "phone", phone)
 
     def email_hash(self, email: str) -> str:
-        return keyed_hash(self._settings.phone_pepper, "email", email.strip().lower())
+        return email_hash(self._settings.phone_pepper, email)
 
     def client_hash(self, kind: str, value: str) -> str:
         return keyed_hash(self._settings.session_secret, kind, value)
