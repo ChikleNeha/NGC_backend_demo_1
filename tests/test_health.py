@@ -38,6 +38,8 @@ def make_settings(database_url: str = DEAD_DATABASE, redis_url: str = DEAD_REDIS
             "field_encryption_keys": FIELD_KEY,
             "internal_token_secret": "i",
             "staff_email_domains": "test.local",
+            "SMS_ADAPTER": "noop",
+            "SMTP_URL": "smtp://localhost:1025",
         }
     )
 
