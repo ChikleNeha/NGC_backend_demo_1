@@ -8,6 +8,7 @@ import sys
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.admin_staff import set_triage
 from app.api.errors import AppError, ErrorCode
 from app.auth.admin_guard import add_staff, audit, count_active_admins, lock_admin_changes
 from app.auth.crypto import FieldCipher, email_hash
@@ -49,14 +50,33 @@ async def create_first_admin(
     return staff_id
 
 
-async def _run(email: str) -> str:
+async def set_triage_officer(
+    db_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    email: str,
+    value: bool,
+) -> str:
+    hashed = email_hash(settings.phone_pepper, email)
+    async with db_factory.begin() as db:
+        staff_id = await db.scalar(select(StaffUser.staff_id).where(StaffUser.email_hash == hashed))
+        if staff_id is None:
+            raise AppError(ErrorCode.NOT_FOUND, "No staff account has this email.")
+        await set_triage(db, staff_id, value, actor_type="system")
+    return staff_id
+
+
+async def _run(args: argparse.Namespace) -> str:
     settings = get_settings()
     configure_logging()
     engine = create_db_engine(settings.database_url)
+    factory = create_session_factory(engine)
     try:
-        return await create_first_admin(
-            create_session_factory(engine), FieldCipher.from_settings(settings), settings, email
-        )
+        if args.command == "set-triage":
+            staff_id = await set_triage_officer(factory, settings, args.email, not args.off)
+            return f"Triage {'off' if args.off else 'on'}: {staff_id}"
+        cipher = FieldCipher.from_settings(settings)
+        staff_id = await create_first_admin(factory, cipher, settings, args.email)
+        return f"Admin created: {staff_id}"
     finally:
         await engine.dispose()
 
@@ -66,13 +86,16 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     first = commands.add_parser("create-first-admin")
     first.add_argument("--email", required=True)
+    triage = commands.add_parser("set-triage")
+    triage.add_argument("--email", required=True)
+    triage.add_argument("--off", action="store_true")
     args = parser.parse_args()
 
     try:
-        staff_id = asyncio.run(_run(args.email))
+        message = asyncio.run(_run(args))
     except AppError as error:
-        sys.exit(error.detail)
-    print(f"Admin created: {staff_id}")
+        sys.exit(error.detail or error.code.value)
+    print(message)
 
 
 if __name__ == "__main__":

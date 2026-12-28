@@ -12,6 +12,19 @@ def test_only_expected_tables_are_registered() -> None:
         "otp_challenges",
         "sessions",
         "staff_invitations",
+        "intake_sessions",
+        "status_transitions",
+        "complaints",
+        "complaint_events",
+        "promises",
+        "review_items",
+        "feedback",
+        "work_orders",
+        "historical_details",
+        "outbox",
+        "notifications",
+        "idempotency_keys",
+        "ingest_jobs",
     }
 
 

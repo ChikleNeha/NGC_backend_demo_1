@@ -3,6 +3,7 @@
 from datetime import datetime
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     Text,
+    false,
     func,
     text,
 )
@@ -47,6 +49,7 @@ class StaffUser(Base):
     role: Mapped[str] = mapped_column(Text)
     active: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+    is_triage: Mapped[bool] = mapped_column(Boolean, server_default=false())
 
 
 class StaffDepartment(Base):
