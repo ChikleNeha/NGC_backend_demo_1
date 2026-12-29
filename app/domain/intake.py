@@ -13,8 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AppError, ErrorCode
 from app.auth.crypto import FieldCipher, constant_time_equals, new_token, new_ulid, token_hash
+from app.config import Settings
 from app.db.models.complaint import IntakeSession
 from app.db.models.reference import Category
+from app.domain.guard import guard_text
 from app.domain.masking import mask_text
 from app.domain.sensitivity import SEEN_KEY, Flags
 
@@ -112,7 +114,12 @@ async def open_session(
 
 
 async def update_draft(
-    db: AsyncSession, session: IntakeSession, fields: DraftFields, cipher: FieldCipher
+    db: AsyncSession,
+    session: IntakeSession,
+    fields: DraftFields,
+    cipher: FieldCipher,
+    *,
+    settings: Settings | None = None,
 ) -> None:
     """Apply changes to a session returned by open_session."""
     changes = fields.model_dump(mode="json", exclude_none=True)
@@ -123,6 +130,13 @@ async def update_draft(
         sealed = cipher.encrypt(description, _context(session.session_id))
         session.description_enc = sealed.blob
         session.description_key_id = sealed.key_id
+        await guard_text(
+            db,
+            description,
+            source_type="intake",
+            source_id=session.session_id,
+            settings=settings,
+        )
 
     if fields.started_on and fields.started_on > (datetime.now(UTC) + IST).date():
         raise AppError(ErrorCode.VALIDATION_ERROR, "The start date can't be in the future.")
@@ -139,6 +153,13 @@ async def update_draft(
 
     for name in ("taluka", "locality"):
         if name in changes:
+            await guard_text(
+                db,
+                changes[name],
+                source_type="intake",
+                source_id=session.session_id,
+                settings=settings,
+            )
             changes[name] = mask_text(changes[name])
 
     session.draft_json = draft | changes

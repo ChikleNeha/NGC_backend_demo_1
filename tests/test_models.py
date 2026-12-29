@@ -28,6 +28,7 @@ def test_only_expected_tables_are_registered() -> None:
         "llm_usage",
         "demo_clock",
         "automation_triggers",
+        "security_flags",
     }
 
 

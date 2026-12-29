@@ -115,7 +115,7 @@ async def edit_intake(
         token=_token(request),
     )
     cipher = _cipher(auth)
-    await update_draft(db, intake, body, cipher)
+    await update_draft(db, intake, body, cipher, settings=auth.settings)
     await db.commit()
     return _draft_out(draft_view(intake, cipher))
 
@@ -146,6 +146,7 @@ async def submit_intake(
         citizen_id=principal.subject_id,
         token=_token(request),
         cipher=_cipher(auth),
+        settings=auth.settings,
     )
     response: JSONResponse = await entry.finish(200, out)
     response.headers.update(decision.headers())

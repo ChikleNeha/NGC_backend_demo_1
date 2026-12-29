@@ -22,6 +22,7 @@ from app.auth.crypto import new_ulid
 from app.config import Environment, Settings, get_settings
 from app.db.models.llm import LLMUsage
 from app.db.session import create_db_engine, create_session_factory
+from app.domain.masking import mask_text
 from app.llm.breaker import CircuitBreaker, default_breaker
 from app.llm.budgets import BudgetManager, default_budgets
 from app.llm.degraded import DegradedStore, default_degraded
@@ -255,6 +256,10 @@ async def complete(
     if data_classification not in ("synthetic", "real", "sensitive"):
         raise InvalidRequest("data_classification must be synthetic, real or sensitive")
     resolved_actor_id, resolved_role = _validate_actor(actor_id, actor_role)
+    # Defence in depth: no personal name/address/phone/email reaches any provider.
+    messages = tuple(
+        ChatMessage(role=message.role, content=mask_text(message.content)) for message in messages
+    )
 
     resolved_timeout = timeout_ms or effective_route_timeout(route, active)
     resolved_max = max_output_tokens if max_output_tokens is not None else config.max_output_tokens

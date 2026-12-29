@@ -20,6 +20,7 @@ from app.db.models.identity import (
 from app.db.models.llm import LLMUsage
 from app.db.models.outbox import IdempotencyKey, IngestJob, Notification, Outbox
 from app.db.models.reference import Category, Department
+from app.db.models.security import SecurityFlag
 from app.db.models.shared import AutomationTrigger, DemoClock
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "Outbox",
     "Promise",
     "ReviewItem",
+    "SecurityFlag",
     "StaffDepartment",
     "StaffInvitation",
     "StaffUser",

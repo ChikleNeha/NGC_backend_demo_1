@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 4 (Intelligence) - in progress
-Current module: Ext0 shared business clock and trigger-once keys - complete; next E2
+Current module: Ext2 adversarial input guard and name/address masking - complete; next E3
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -47,6 +47,19 @@ Rule: one module per chat. At its end, update this file for the next one.
   idempotency, retention and audit real-time fields stay on real time. Verified:
   `tests/test_ext0_clock.py` 12 passed; migration upgrade/downgrade/check tests pass;
   full suite 1095 passed, 59 skipped, 7 live deselected; ruff check/format and mypy pass.
+- Ext2 (Extensions): adversarial input guard and name/address masking. Migration 0012 adds
+  `security_flags` (source_type/source_id index, one row per detected rule) and
+  `SecurityFlag`; `app/domain/guard.py` detects en/hi/mr/Hinglish injection rules with
+  NFKC/case/whitespace normalization, stores only keyed HMAC/rule IDs/score and writes
+  `injection_flagged` audit detail with no raw text; optional `guard_classifier`
+  confirmation uses only `llm.complete(route="guard_classifier")`, schema-validated and
+  failure-isolated; untrusted/retrieved/assistant delimiter helpers and sealed withholding
+  added. Masking covers existing phone/email/UPI/PAN/bank/house/pincode patterns plus
+  conservative labelled names/addresses and flagged landmarks; log masking uses it and the
+  gateway masks messages before every provider call/trace. Intake description/locality,
+  complaint submit free text and suspicious ingest filenames are flagged while normal
+  complaint creation/routing continues. Verified: `tests/test_ext2_guard.py` 49 passed;
+  full suite 1144 passed, 59 skipped, 7 deselected; ruff check/format and mypy pass.
 - Phase 4 M2: shared-deadline fallback, Redis TTL circuit breaker/degraded/budgets,
   actor-attributed per-attempt `llm_usage`, OpenRouter ZDR/free guard, optional Langfuse.
   Measured live deviation from spec 7.2 recorded below. Verified: full suite 1083 passed,
@@ -309,6 +322,19 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
 - app/api/admin_demo.py (router mounted in app/main.py)
 - tests/test_ext0_clock.py; updated tests/test_models.py expected table set
 
+## Key files (Ext2)
+- migrations/versions/0012_security_flags.py; app/db/models/security.py (SecurityFlag)
+- app/domain/guard.py (scan_text, normalize_text, flag_injection, guard_text,
+  guard_retrieved_text, confirm_with_classifier, wrap_untrusted,
+  prepare_untrusted_for_model, mask_for_model)
+- app/domain/masking.py (labelled en/hi/mr/Hinglish name/address masking, optional
+  landmark masking, mask_for_model); app/observability/masking.py (log masking)
+- app/llm/gateway.py (defence-in-depth message masking before provider calls)
+- integrated boundaries: app/domain/intake.py (update_draft), app/domain/submit.py
+  (submit_complaint), app/api/intake.py, app/api/admin_ingest.py (filename flags),
+  app/domain/audit.py (Detail allows rule-ID lists)
+- tests/test_ext2_guard.py; updated tests/test_models.py expected table set
+
 ## Decisions
 - system may move submitted to triaged or flagged_for_review, triaged to assigned or
   flagged_for_review, and reopened to escalated. Admins act as officers.
@@ -400,6 +426,21 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   losing Redis never blocks filing. OpenRouter always sends ZDR routing and blocks free
   variants for real/sensitive data. Langfuse exporter is optional, masked-only, and timeout
   isolated.
+- Ext2: `security_flags` stores one row per detected rule (sharing the same score and keyed
+  HMAC `text_hash`); audit detail for `injection_flagged` has `rule_ids`, `score` and
+  `text_hash` only. Guard hashing uses the existing `PHONE_PEPPER` with purpose
+  `security_flag`; no new config, model or route was added. Deterministic rules always flag
+  and never drop a complaint; they run on intake description/locality/taluka, complaint
+  submit free text and ingested filename metadata. High-score model confirmation is an
+  explicit helper (`confirm_with_classifier`) using only `guard_classifier` through
+  `llm.complete`; failures/timeouts/invalid schema are swallowed and the rule result stands.
+  Intake/submit currently use rules only (no automatic external call), keeping filing free
+  of model dependence. Name/address masking is conservative and label-based in en/hi/mr/
+  Hinglish; landmarks mask only with `mask_landmarks=True`. Phone/email/UPI/PAN/bank/house/
+  pincode patterns remain. Gateway masks message text before every provider call and
+  sensitive/sealed export text is `None`; delivered logs/traces still see only masked text.
+  Untrusted/retrieved/assistant helpers wrap data in explicit delimiters and strip nested
+  delimiters; sealed text is withheld (`None`), never mask-and-sent.
 
 ## Open
 - Phase 4 M1 live completions pass for all three tiers on NIM (`MODEL_DEEP` now same as
@@ -407,10 +448,10 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   reports the configured embedding model degraded) and must be retried later without switching
   models.
 - Phase 4 M2 complete; live Langfuse trace verified with synthetic data on 2026-12-29 (see
-  M2 above). Real/sensitive complaint text still needs name/address masking before any
-  external model use; OpenRouter free variants are blocked for real/sensitive data by the
-  adapter hook until paid/approved models exist, and free endpoints currently have no ZDR
-  route (live synthetic tests opt out explicitly; ZDR remains the runtime default).
+  M2 above). Ext2 adds conservative name/address masking and defence-in-depth gateway input
+  masking; OpenRouter free variants remain blocked for real/sensitive data by the adapter
+  hook until paid/approved models exist, and free endpoints currently have no ZDR route
+  (live synthetic tests opt out explicitly; ZDR remains the runtime default).
 - Sealed reveal flow not built: `can_reveal_sealed`, step up, reason, 15 minute grant,
   `sealed_access`, audit. Sealed unclassified items cannot be decided; admin is alerted.
   With reveal, alert only if no active triage officer has the permission.
@@ -422,14 +463,16 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   locally), citizen SMS is noop, and M6 notifications record `noop:` provider refs.
 - No admin approval endpoint (dual control); no email to admins on role change.
 - Optional `STAFF_APP_URL` for invite links.
-- Missing infrastructure/security pieces: gitleaks hook, PgBouncer test, name/address
-  masking (needed before real complaint text reaches any external model), Celery trace_id,
+- Missing infrastructure/security pieces: gitleaks hook, PgBouncer test, Celery trace_id,
   deployment (O3), staff domains (O5), SMS provider (O4), internal service token, security
   headers, 64 KB body limit, fail-open read limiter, row level security; behind a proxy set
   `FORWARDED_ALLOW_IPS`.
+- Ext2 follow-up when assistant/retrieval modules exist: call `guard_retrieved_text`/
+  `prepare_untrusted_for_model`/`wrap_untrusted` at those boundaries and decide whether
+  `confirm_with_classifier` should be invoked automatically (currently explicit helper;
+  intake/submit remain model-free). Masking prefers labelled false negatives.
 - Check Hindi and Marathi promise wording; verify phrasing in all citizen templates.
-- Phase 4: graph resume after review decisions; handle names and addresses before real
-  complaint text reaches an external model (synthetic data only until then).
+- Phase 4: graph resume after review decisions.
 - Phase 6: category text index with en/mr/hi aliases (spec 11.1); row-level hash/version
   pipeline (spec 11.3).
 - Deferred scope: clusters, embeddings, attachments/uploads; keep the Section 14.5
@@ -440,10 +483,8 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
 ## Blockers
 - Sealed reveal flow not built (see Open above): sealed unclassified items cannot be
   decided until it exists.
-- Phase 4 work (graph resume, masking names/addresses for real data) blocks any real-data
-  external-model use; synthetic data only until then.
-- Phase 4: handle names and addresses before real complaint text reaches an external model.
-  Synthetic data only until then.
+- Phase 4 graph resume after review decisions remains open; E2 now provides masked model
+  inputs and sealed withholding before any external-model use.
 
 ## Deferred
 - Deferred scope is included in `Open` above (clusters, embeddings, attachments/uploads,

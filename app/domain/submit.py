@@ -10,10 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AppError, ErrorCode
 from app.auth.crypto import FieldCipher, new_ulid
+from app.config import Settings
 from app.db.models.complaint import Complaint, Promise
 from app.db.models.identity import Citizen
 from app.db.models.outbox import Outbox
 from app.db.models.reference import Category
+from app.domain.guard import guard_text
 from app.domain.intake import draft_view, open_session
 from app.domain.masking import mask_text
 from app.domain.routing import change_status, route
@@ -68,6 +70,7 @@ async def submit_complaint(
     citizen_id: str,
     token: str | None,
     cipher: FieldCipher,
+    settings: Settings | None = None,
 ) -> SubmitOut:
     session = await open_session(db, session_id, citizen_id=citizen_id, token=token)
     view = draft_view(session, cipher)
@@ -123,6 +126,15 @@ async def submit_complaint(
         citizen.email_enc, citizen.email_key_id = sealed.blob, sealed.key_id
 
     await db.flush()
+    for free_text in (description, view.draft["taluka"], view.draft["locality"]):
+        await guard_text(
+            db,
+            str(free_text),
+            source_type="complaint",
+            source_id=complaint_id,
+            complaint_id=complaint_id,
+            settings=settings,
+        )
     await change_status(db, complaint, Status.SUBMITTED, Actor.CITIZEN, actor_id=citizen_id)
     await route(db, complaint, screening, seen)
 

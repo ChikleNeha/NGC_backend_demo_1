@@ -24,6 +24,7 @@ from app.auth.crypto import FieldCipher
 from app.auth.permissions import Permission
 from app.auth.sessions import Principal
 from app.domain.audit import append_event
+from app.domain.guard import guard_text
 from app.domain.ingest import MAX_UPLOAD_BYTES, IngestKind, clean_filename, ingest_csv
 
 router = APIRouter(prefix="/v1/admin/ingest", tags=["admin"], dependencies=[Depends(no_store)])
@@ -145,6 +146,13 @@ async def upload_csv(
         data=data,
         cipher=FieldCipher.from_settings(auth.settings),
         created_by=principal.subject_id,
+    )
+    await guard_text(
+        db,
+        filename,
+        source_type="filename",
+        source_id=job.job_id,
+        settings=auth.settings,
     )
     await append_event(
         db,

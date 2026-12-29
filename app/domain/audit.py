@@ -28,7 +28,7 @@ HASHED_FIELDS = (
     "prev_hash",
 )
 
-Detail = Mapping[str, str | int | bool | None]
+Detail = Mapping[str, str | int | float | bool | list[str] | None]
 
 
 def event_hash(event: ComplaintEvent) -> str:

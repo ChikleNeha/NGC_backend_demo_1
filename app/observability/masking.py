@@ -7,6 +7,7 @@ from uuid import UUID
 
 from structlog.typing import EventDict
 
+from app.domain.masking import mask_names_and_addresses
 from app.observability.redaction import REDACTED, redact_secrets
 
 ID_REDACTED = "[ID_REDACTED]"
@@ -67,6 +68,7 @@ TEXT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 def mask_text(text: str) -> str:
     """Mask personal data and secrets that can be recognised by their shape."""
     text = redact_secrets(text)
+    text = mask_names_and_addresses(text)
     for pattern, replacement in TEXT_RULES:
         text = pattern.sub(replacement, text)
     return text
