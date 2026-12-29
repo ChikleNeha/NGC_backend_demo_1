@@ -423,7 +423,9 @@ async def _seed_multilingual(
     return created
 
 
-async def _seed_policy_v1(db: AsyncSession, files: dict[IngestKind, Path]) -> str:
+async def _seed_policy_v1(
+    db: AsyncSession, files: dict[IngestKind, Path], cipher: FieldCipher
+) -> str:
     snapshot = parse_snapshot(
         {
             "department_directory.csv": files[IngestKind.DEPARTMENTS].read_bytes(),
@@ -433,7 +435,7 @@ async def _seed_policy_v1(db: AsyncSession, files: dict[IngestKind, Path]) -> st
         },
         version=1,
     )
-    result = await apply_snapshot(db, snapshot, activated_by="system:seed")
+    result = await apply_snapshot(db, snapshot, activated_by="system:seed", cipher=cipher)
     if result.rejected:
         raise AppError(
             ErrorCode.VALIDATION_ERROR,
@@ -467,7 +469,7 @@ async def seed_demo(
             created_by=None,
         )
 
-    policy_version_id = await _seed_policy_v1(db, files)
+    policy_version_id = await _seed_policy_v1(db, files, cipher)
     shift = await _rebase_history(db, moment)
     officers = await _seed_demo_officers(db, cipher, settings)
     categories = list(await db.scalars(select(Category).order_by(Category.category_id)))

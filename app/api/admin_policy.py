@@ -20,6 +20,7 @@ from app.api.deps import Auth, require
 from app.api.errors import AppError, ErrorCode
 from app.api.idempotency import claim
 from app.api.staff_complaints import get_db
+from app.auth.crypto import FieldCipher
 from app.auth.permissions import Permission
 from app.auth.sessions import Principal
 from app.db.models import (
@@ -284,6 +285,7 @@ async def apply_policy(
         activated_by=principal.subject_id,
         cache=_cache_from_request(request),
         trace_id=getattr(request.state, "trace_id", None),
+        cipher=FieldCipher.from_settings(auth.settings),
     )
     if result.rejected:
         body = RejectOut(

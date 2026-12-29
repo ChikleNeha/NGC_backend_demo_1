@@ -44,6 +44,7 @@ CROCKFORD = set("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 WRITTEN_TOPICS = {
     "notification.complaint_submitted",
     "notification.promise_broken",
+    "notification.information_request",
     "department.reassigned",
     "webhook.department",
     "admin_alert.no_officer",
@@ -206,6 +207,7 @@ def test_every_written_topic_has_an_explicit_classification() -> None:
     handled = {
         "notification.complaint_submitted",
         "notification.promise_broken",
+        "notification.information_request",
         "department.reassigned",
         "admin_alert.no_officer",
         "admin_alert.no_triage_officer",
@@ -217,6 +219,7 @@ def test_every_written_topic_has_an_explicit_classification() -> None:
     assert handled <= set(STAFF_TEMPLATES) | set(CITIZEN_TEMPLATES) | {
         "notification.complaint_submitted",
         "notification.promise_broken",
+        "notification.information_request",
     }
 
 

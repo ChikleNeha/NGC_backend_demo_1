@@ -1,7 +1,7 @@
 """Department and officer routing (spec 14.7). The caller commits."""
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,7 @@ from app.db.models import (
     WorkOrder,
 )
 from app.domain.audit import append_event
+from app.domain.policy import EffectivePolicy
 from app.domain.promises import create_promises, settle_promise
 from app.domain.sensitivity import CARRIED_KEY, Flags, Screening
 from app.domain.state_machine import Actor, Status, validate_transition
@@ -113,21 +114,34 @@ async def _settle_assignment(db: AsyncSession, complaint_id: str) -> None:
 async def assign(
     db: AsyncSession,
     complaint: Complaint,
-    category: Category,
+    category: Category | None,
     actor: Actor,
     *,
     actor_id: str | None = None,
     previous_department_id: str | None = None,
+    policy: EffectivePolicy | None = None,
 ) -> None:
     """Spec 14.7. With no officer, the status stays and an admin is alerted."""
-    department_id = category.responsible_department_id
+    policy_version_id: str | None
+    if policy is not None:
+        department_id = policy.department_id
+        sla_days = policy.sla_days
+        default_assignee = policy.assignee
+        policy_version_id = policy.policy_version_id
+    else:
+        if category is None:
+            raise LookupError("Category is required without an effective policy")
+        department_id = category.responsible_department_id
+        sla_days = category.sla_days
+        default_assignee = category.default_assignee
+        policy_version_id = complaint.policy_version_id
     ids = {"complaint_id": complaint.complaint_id, "department_id": department_id}
     await create_promises(
         db,
         complaint_id=complaint.complaint_id,
         language=complaint.language,
         filed_at=complaint.filed_at,
-        sla_days=category.sla_days,
+        sla_days=sla_days,
     )
     if previous_department_id not in (None, department_id):
         await append_event(
@@ -140,7 +154,7 @@ async def assign(
         )
         db.add(Outbox(id=new_ulid(), topic="department.reassigned", payload=ids))
 
-    staff_id = await pick_officer(db, department_id, category.default_assignee)
+    staff_id = await pick_officer(db, department_id, default_assignee)
     if staff_id is None:
         db.add(Outbox(id=new_ulid(), topic="admin_alert.no_officer", payload=ids))
         await db.flush()
@@ -155,25 +169,52 @@ async def assign(
             complaint_id=complaint.complaint_id,
             department_id=department_id,
             assignee_staff_id=staff_id,
+            policy_version_id=policy_version_id,
         )
     )
-    department = await db.get_one(Department, department_id)
-    payload = ids | {"status": complaint.status, "webhook_id": department.webhook_id}
+    department = await db.get(Department, department_id)
+    payload = ids | {
+        "status": complaint.status,
+        "webhook_id": department.webhook_id if department is not None else None,
+    }
     db.add(Outbox(id=new_ulid(), topic="webhook.department", payload=payload))
     await db.flush()
 
 
 async def route(
-    db: AsyncSession, complaint: Complaint, screening: Screening, carried: Flags
+    db: AsyncSession,
+    complaint: Complaint,
+    screening: Screening,
+    carried: Flags,
+    *,
+    policy: EffectivePolicy | None = None,
 ) -> None:
     """Called once at submit: to review, or to an officer."""
     await db.flush()  # loads filed_at for a new complaint
     category = None
     if complaint.category_id:
         category = await db.get(Category, complaint.category_id)
-    complaint.department_id = category.responsible_department_id if category else None
-    complaint.sensitive = int(screening.flags.sensitive)
-    complaint.identity_hidden = int(screening.flags.identity_hiding)
+    if policy is not None:
+        complaint.department_id = policy.department_id
+        complaint.sla_due_at = policy.due_date(complaint.filed_at)
+        complaint.sensitive = int(
+            bool(complaint.sensitive) or screening.flags.sensitive or policy.sensitive
+        )
+        complaint.identity_hidden = int(
+            bool(complaint.identity_hidden)
+            or screening.flags.identity_hiding
+            or policy.identity_hiding
+        )
+    else:
+        complaint.department_id = category.responsible_department_id if category else None
+        if category is not None:
+            complaint.sla_due_at = complaint.filed_at + timedelta(days=category.sla_days)
+        complaint.sensitive = int(bool(complaint.sensitive) or screening.flags.sensitive)
+        complaint.identity_hidden = int(
+            bool(complaint.identity_hidden) or screening.flags.identity_hiding
+        )
+    has_category = category is not None or policy is not None
+    policy_review = bool(policy is not None and policy.require_review)
     # Every complaint gets the assignment promise, review ones included.
     await create_promises(
         db,
@@ -182,8 +223,12 @@ async def route(
         filed_at=complaint.filed_at,
     )
 
-    if screening.review_rule or category is None:
-        rule = screening.review_rule or "no_category"
+    if screening.review_rule or policy_review or not has_category:
+        rule = (
+            screening.review_rule
+            or ("policy_require_review" if policy_review else None)
+            or "no_category"
+        )
         db.add(
             ReviewItem(
                 review_id=new_ulid(),
@@ -195,7 +240,7 @@ async def route(
         await change_status(
             db, complaint, Status.FLAGGED_FOR_REVIEW, Actor.SYSTEM, policy_rule=rule
         )
-        if category is None and not await _has_triage_officer(db):
+        if not has_category and not await _has_triage_officer(db):
             db.add(
                 Outbox(
                     id=new_ulid(),
@@ -204,7 +249,7 @@ async def route(
                 )
             )
             # Reveal permission doesn't exist yet, so no triage officer can read a sealed item.
-        if category is None and screening.flags.sealed:
+        if not has_category and screening.flags.sealed:
             db.add(
                 Outbox(
                     id=new_ulid(),
@@ -216,4 +261,4 @@ async def route(
         return
 
     await change_status(db, complaint, Status.TRIAGED, Actor.SYSTEM)
-    await assign(db, complaint, category, Actor.SYSTEM)
+    await assign(db, complaint, category, Actor.SYSTEM, policy=policy)

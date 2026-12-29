@@ -25,13 +25,21 @@ from redis.exceptions import RedisError
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.crypto import new_ulid
+from app.auth.crypto import DecryptionError, FieldCipher, new_ulid
 from app.db.models import (
+    Category,
+    Complaint,
+    ComplaintEvent,
+    Department,
+    FieldAnswer,
+    InformationRequest,
+    Outbox,
     PolicyCategory,
     PolicyDepartment,
     PolicyField,
     PolicyLocalRule,
     PolicyVersion,
+    WorkOrder,
 )
 from app.domain.audit import append_event
 from app.domain.clock import business_now, real_now
@@ -275,6 +283,111 @@ class EffectivePolicy:
     def due_date(self, filed_at: datetime) -> datetime:
         """Due date is the original filing time plus the effective SLA in calendar days."""
         return filed_at + timedelta(days=self.sla_days)
+
+
+def validate_field_value(field: Any, value: Any) -> bool:
+    """Validate one stored answer against a field definition (addendum A3)."""
+    field_type = getattr(field, "type", None)
+    constraint = getattr(field, "constraint", None)
+    if field_type == "text":
+        return isinstance(value, str) and value.strip() != ""
+    if field_type == "integer":
+        if type(value) is not int:
+            return False
+        if not isinstance(constraint, str):
+            return False
+        match = INTEGER_RANGE.fullmatch(constraint)
+        if match is None:
+            return False
+        return int(match.group(1)) <= value <= int(match.group(2))
+    if field_type == "boolean":
+        return type(value) is bool
+    if field_type == "enum":
+        if not isinstance(value, str) or not isinstance(constraint, str):
+            return False
+        return value in constraint.split("|")
+    return False
+
+
+def evaluate_field_answers(
+    definitions: Sequence[FieldDefinition], answers: Mapping[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Return (missing, invalid) field IDs in definition order."""
+    missing: list[str] = []
+    invalid: list[str] = []
+    for definition in definitions:
+        if definition.field_id not in answers:
+            missing.append(definition.field_id)
+        elif not validate_field_value(definition, answers[definition.field_id]):
+            invalid.append(definition.field_id)
+    return missing, invalid
+
+
+def answer_context(owner_type: str, owner_id: str, field_id: str) -> str:
+    return f"field_answer:{owner_type}:{owner_id}:{field_id}"
+
+
+def encode_answer(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def decode_answer(plaintext: str) -> Any:
+    return json.loads(plaintext)
+
+
+async def store_field_answers(
+    db: AsyncSession,
+    *,
+    owner_type: str,
+    owner_id: str,
+    answers: Mapping[str, Any],
+    cipher: FieldCipher,
+) -> None:
+    """Encrypt and upsert field answers. Plain values never reach the database or logs."""
+    for field_id, value in answers.items():
+        if not isinstance(field_id, str):
+            continue
+        context = answer_context(owner_type, owner_id, field_id)
+        sealed = cipher.encrypt(encode_answer(value), context)
+        row = await db.get(FieldAnswer, (owner_type, owner_id, field_id))
+        if row is None:
+            db.add(
+                FieldAnswer(
+                    owner_type=owner_type,
+                    owner_id=owner_id,
+                    field_id=field_id,
+                    value_enc=sealed.blob,
+                    key_id=sealed.key_id,
+                    updated_at=real_now(),
+                )
+            )
+        else:
+            row.value_enc = sealed.blob
+            row.key_id = sealed.key_id
+            row.updated_at = real_now()
+    await db.flush()
+
+
+async def load_field_answers(
+    db: AsyncSession,
+    *,
+    owner_type: str,
+    owner_id: str,
+    cipher: FieldCipher,
+) -> dict[str, Any]:
+    rows = list(
+        await db.scalars(
+            select(FieldAnswer)
+            .where(FieldAnswer.owner_type == owner_type, FieldAnswer.owner_id == owner_id)
+            .order_by(FieldAnswer.field_id)
+        )
+    )
+    answers: dict[str, Any] = {}
+    for row in rows:
+        context = answer_context(owner_type, owner_id, row.field_id)
+        plaintext = cipher.decrypt(row.key_id, row.value_enc, context)
+        answers[row.field_id] = decode_answer(plaintext)
+    return answers
 
 
 def _error(
@@ -1046,7 +1159,7 @@ def content_hash(snapshot: Snapshot) -> str:
     return sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _result_from_version(row: PolicyVersion) -> ApplyResult:
+async def _result_from_version(db: AsyncSession, row: PolicyVersion) -> ApplyResult:
     errors = tuple(
         PolicyError(
             file=str(item.get("file", "")),
@@ -1057,19 +1170,323 @@ def _result_from_version(row: PolicyVersion) -> ApplyResult:
         )
         for item in (row.errors_json or [])
     )
+    re_evaluated = 0
+    if row.status != "rejected":
+        detail = await db.scalar(
+            select(ComplaintEvent.detail_json)
+            .where(
+                ComplaintEvent.complaint_id.is_(None),
+                ComplaintEvent.action == "policy_activated",
+                ComplaintEvent.detail_json["policy_version_id"].astext == row.policy_version_id,
+            )
+            .order_by(ComplaintEvent.event_id.desc())
+            .limit(1)
+        )
+        if isinstance(detail, dict) and isinstance(detail.get("re_evaluated"), int):
+            re_evaluated = detail["re_evaluated"]
     return ApplyResult(
         policy_version_id=row.policy_version_id,
         version=row.version,
         status=row.status,
         content_hash=row.content_hash,
         activated_at=row.activated_at,
-        re_evaluated=0,
+        re_evaluated=re_evaluated,
         errors=errors,
     )
 
 
 async def _lock_policy_head(db: AsyncSession) -> None:
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext('cc.policy_versions'))"))
+
+
+async def _sync_reference_rows(db: AsyncSession, snapshot: Snapshot) -> None:
+    """Add missing legacy department/category rows needed by existing foreign keys.
+
+    Existing rows and history stay untouched; the snapshot remains the source of routing.
+    """
+    for dept in snapshot.departments:
+        if await db.get(Department, dept.department_id) is None:
+            db.add(
+                Department(
+                    department_id=dept.department_id,
+                    name=dept.department_name,
+                    jurisdiction_type=dept.jurisdiction_type,
+                    jurisdiction_mapping=dept.jurisdiction_mapping,
+                    contact_channel=dept.contact_channel,
+                    webhook_id=dept.mock_webhook_id,
+                    active=1,
+                    service_scope=dept.service_scope,
+                    contact_email_demo=dept.contact_email_demo,
+                )
+            )
+    await db.flush()
+    for cat in snapshot.categories:
+        if await db.get(Category, cat.category_id) is None:
+            db.add(
+                Category(
+                    category_id=cat.category_id,
+                    category=cat.category,
+                    subcategory=cat.subcategory,
+                    responsible_department_id=cat.responsible_department_id,
+                    default_assignee=cat.default_assignee,
+                    sla_days=cat.sla_days,
+                    sensitive=int(cat.sensitive),
+                    identity_hiding=int(cat.identity_hiding),
+                    priority=cat.default_priority,
+                    auto_resolution_allowed=int(cat.auto_resolution_allowed),
+                )
+            )
+    await db.flush()
+
+
+async def _re_evaluate_open_cases(
+    db: AsyncSession,
+    snapshot: Snapshot,
+    *,
+    version_id: str,
+    activated_at: datetime,
+    activated_by: str,
+    cipher: FieldCipher | None,
+    trace_id: str | None,
+) -> int:
+    """Re-evaluate every open complaint inside the activation transaction."""
+    from app.domain.promises import append_resolution_promise, supersede_pending_resolution
+    from app.domain.routing import pick_officer
+
+    snapshot_fields = {
+        row.field_id: FieldDefinition(
+            field_id=row.field_id,
+            prompt=row.prompt,
+            type=row.type,
+            constraint=row.constraint,
+        )
+        for row in snapshot.fields
+    }
+    complaints = list(
+        await db.scalars(
+            select(Complaint)
+            .where(
+                Complaint.status.not_in(["closed", "rejected"]),
+                # Legacy rows imported before policy versioning stay untouched.
+                Complaint.policy_version_id.is_not(None),
+            )
+            .order_by(Complaint.complaint_id)
+            .with_for_update()
+        )
+    )
+    changed = 0
+    for complaint in complaints:
+        if complaint.policy_version_id == version_id:
+            continue
+        previous_version_id = complaint.policy_version_id
+        previous_department_id = complaint.department_id
+        previous_due_at = complaint.sla_due_at
+        previous_flags = (bool(complaint.sensitive), bool(complaint.identity_hidden))
+        policy = None
+        if complaint.category_id is not None:
+            try:
+                policy = effective_policy_from_snapshot(
+                    snapshot,
+                    complaint.category_id,
+                    complaint.taluka,
+                    policy_version_id=version_id,
+                )
+            except LookupError:
+                policy = None
+
+        detail: dict[str, Any] = {
+            "policy_version_id": version_id,
+            "previous_policy_version_id": previous_version_id,
+            "version": snapshot.version,
+            "previous_department_id": previous_department_id,
+        }
+        if policy is None:
+            complaint.policy_version_id = version_id
+            await append_event(
+                db,
+                complaint_id=complaint.complaint_id,
+                actor_type="system",
+                actor_id=activated_by,
+                action="policy_re_evaluated",
+                reason="policy_change",
+                detail=detail | {"department_id": previous_department_id},
+                trace_id=trace_id,
+            )
+            changed += 1
+            continue
+
+        new_due_at = policy.due_date(complaint.filed_at)
+        overdue = new_due_at <= activated_at
+        complaint.policy_version_id = version_id
+        complaint.department_id = policy.department_id
+        complaint.sla_due_at = new_due_at
+        # Ratchet only up: new policy can add protections, never remove earlier ones.
+        complaint.sensitive = int(previous_flags[0] or policy.sensitive)
+        complaint.identity_hidden = int(previous_flags[1] or policy.identity_hiding)
+
+        if previous_department_id != policy.department_id:
+            old_orders = list(
+                await db.scalars(
+                    select(WorkOrder)
+                    .where(
+                        WorkOrder.complaint_id == complaint.complaint_id,
+                        WorkOrder.status != "superseded",
+                    )
+                    .order_by(WorkOrder.created_at, WorkOrder.id)
+                )
+            )
+            for order in old_orders:
+                order.status = "superseded"
+            existing_new_order = await db.scalar(
+                select(WorkOrder.id).where(
+                    WorkOrder.complaint_id == complaint.complaint_id,
+                    WorkOrder.policy_version_id == version_id,
+                )
+            )
+            new_order_id: str | None = existing_new_order
+            if existing_new_order is None:
+                assignee = await pick_officer(db, policy.department_id, policy.assignee)
+                new_order = WorkOrder(
+                    id=new_ulid(),
+                    complaint_id=complaint.complaint_id,
+                    department_id=policy.department_id,
+                    assignee_staff_id=assignee,
+                    status="open",
+                    policy_version_id=version_id,
+                )
+                db.add(new_order)
+                new_order_id = new_order.id
+            db.add(
+                Outbox(
+                    id=new_ulid(),
+                    topic="department.reassigned",
+                    payload={
+                        "complaint_id": complaint.complaint_id,
+                        "department_id": policy.department_id,
+                    },
+                )
+            )
+            detail["superseded_work_order_ids"] = [order.id for order in old_orders]
+            detail["work_order_id"] = new_order_id
+        else:
+            new_order_id = None
+
+        superseded = await supersede_pending_resolution(
+            db, complaint.complaint_id, reason="policy_change", now=activated_at
+        )
+        new_promise = await append_resolution_promise(
+            db,
+            complaint_id=complaint.complaint_id,
+            language=complaint.language,
+            due_at=new_due_at,
+            reason="policy_change_overdue" if overdue else "policy_change",
+            now=activated_at,
+        )
+
+        answers: dict[str, Any] = {}
+        answer_rows = list(
+            await db.scalars(
+                select(FieldAnswer)
+                .where(
+                    FieldAnswer.owner_type == "complaint",
+                    FieldAnswer.owner_id == complaint.complaint_id,
+                )
+                .order_by(FieldAnswer.field_id)
+            )
+        )
+        if answer_rows:
+            if cipher is None:
+                from app.config import get_settings
+
+                cipher = FieldCipher.from_settings(get_settings())
+            for row in answer_rows:
+                try:
+                    plaintext = cipher.decrypt(
+                        row.key_id,
+                        row.value_enc,
+                        answer_context("complaint", complaint.complaint_id, row.field_id),
+                    )
+                    answers[row.field_id] = decode_answer(plaintext)
+                except (DecryptionError, ValueError, TypeError):
+                    answers[row.field_id] = None
+        missing_fields, invalid_fields = evaluate_field_answers(policy.field_definitions, answers)
+        for row in answer_rows:
+            if row.field_id not in {d.field_id for d in policy.field_definitions}:
+                definition = snapshot_fields.get(row.field_id)
+                if (
+                    definition is None
+                    or not validate_field_value(definition, answers.get(row.field_id))
+                ) and row.field_id not in invalid_fields:
+                    invalid_fields.append(row.field_id)
+        requested_fields = missing_fields + invalid_fields
+        request_id: str | None = None
+        if requested_fields:
+            if missing_fields and invalid_fields:
+                request_reason = "policy_change"
+            elif missing_fields:
+                request_reason = "missing_required"
+            else:
+                request_reason = "invalid_answer"
+            existing_request = await db.scalar(
+                select(InformationRequest.request_id).where(
+                    InformationRequest.complaint_id == complaint.complaint_id,
+                    InformationRequest.policy_version_id == version_id,
+                    InformationRequest.status == "open",
+                )
+            )
+            if existing_request is None:
+                request = InformationRequest(
+                    request_id=new_ulid(),
+                    complaint_id=complaint.complaint_id,
+                    policy_version_id=version_id,
+                    field_ids=requested_fields,
+                    reason=request_reason,
+                    status="open",
+                    created_at=activated_at,
+                )
+                db.add(request)
+                request_id = request.request_id
+                db.add(
+                    Outbox(
+                        id=new_ulid(),
+                        topic="notification.information_request",
+                        payload={
+                            "complaint_id": complaint.complaint_id,
+                            "information_request_id": request_id,
+                        },
+                    )
+                )
+
+        detail.update(
+            {
+                "department_id": policy.department_id,
+                "previous_sla_due_at": (
+                    previous_due_at.isoformat() if previous_due_at is not None else None
+                ),
+                "sla_due_at": new_due_at.isoformat(),
+                "overdue": overdue,
+                "overdue_reason": "policy_change" if overdue else None,
+                "superseded_promise_ids": [row.promise_id for row in superseded],
+                "new_promise_id": new_promise.promise_id if new_promise is not None else None,
+                "work_order_id": new_order_id,
+                "information_request_id": request_id,
+                "missing_fields": missing_fields,
+                "invalid_fields": invalid_fields,
+            }
+        )
+        await append_event(
+            db,
+            complaint_id=complaint.complaint_id,
+            actor_type="system",
+            actor_id=activated_by,
+            action="policy_re_evaluated",
+            reason="policy_change_overdue" if overdue else "policy_change",
+            detail=detail,
+            trace_id=trace_id,
+        )
+        changed += 1
+    await db.flush()
+    return changed
 
 
 async def apply_snapshot(
@@ -1079,6 +1496,7 @@ async def apply_snapshot(
     activated_by: str,
     cache: Redis | None = None,
     trace_id: str | None = None,
+    cipher: FieldCipher | None = None,
 ) -> ApplyResult:
     """Validate and activate one snapshot atomically. The caller commits."""
     await _lock_policy_head(db)
@@ -1095,7 +1513,7 @@ async def apply_snapshot(
             )
         )
         if replay is not None:
-            return _result_from_version(replay)
+            return await _result_from_version(db, replay)
 
     errors = validate_snapshot(snapshot, active_version)
     created_at = real_now()
@@ -1209,6 +1627,16 @@ async def apply_snapshot(
         ]
     )
     await db.flush()
+    await _sync_reference_rows(db, snapshot)
+    re_evaluated = await _re_evaluate_open_cases(
+        db,
+        snapshot,
+        version_id=version_id,
+        activated_at=activated_at,
+        activated_by=activated_by,
+        cipher=cipher,
+        trace_id=trace_id,
+    )
     await append_event(
         db,
         complaint_id=None,
@@ -1220,6 +1648,7 @@ async def apply_snapshot(
             "version": snapshot.version,
             "content_hash": digest,
             "previous_policy_version_id": old_active_id,
+            "re_evaluated": re_evaluated,
         },
         trace_id=trace_id,
     )
@@ -1230,7 +1659,7 @@ async def apply_snapshot(
         status="active",
         content_hash=digest,
         activated_at=activated_at,
-        re_evaluated=0,
+        re_evaluated=re_evaluated,
     )
 
 
@@ -1331,6 +1760,102 @@ def _escalation_hours(raw: str | None) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
+def _resolve_effective_policy(
+    *,
+    policy_version_id: str,
+    category: Any,
+    rule: Any | None,
+    department_name: str | None,
+    fields: Mapping[str, FieldDefinition],
+) -> EffectivePolicy:
+    """Single effective-policy resolver shared by the DB and snapshot paths."""
+    department_id = rule.department_id if rule is not None else category.responsible_department_id
+    sla_days = int(rule.sla_days if rule is not None else category.sla_days)
+    default_assignee = (
+        f"{department_name} - Duty Officer (Demo)" if department_name else category.default_assignee
+    )
+    assignee = (
+        default_assignee if rule is not None else (category.default_assignee or default_assignee)
+    )
+    require_review = bool(
+        category.sensitive
+        or category.identity_hiding
+        or not category.auto_resolution_allowed
+        or (rule.require_review if rule is not None else False)
+    )
+    required_fields = tuple(category.required_fields or ())
+    field_definitions: list[FieldDefinition] = []
+    for field_id in required_fields:
+        record = fields.get(field_id)
+        if record is None:
+            raise LookupError(f"Missing field definition for {field_id}")
+        field_definitions.append(record)
+    return EffectivePolicy(
+        policy_version_id=policy_version_id,
+        department_id=department_id,
+        department_name=department_name,
+        assignee=assignee,
+        sla_days=sla_days,
+        due_rule=f"filed_at + {sla_days} calendar days",
+        sensitive=bool(category.sensitive),
+        identity_hiding=bool(category.identity_hiding),
+        auto_resolution_allowed=bool(category.auto_resolution_allowed),
+        require_review=require_review,
+        required_fields=required_fields,
+        evidence_mode=category.evidence_mode,
+        escalation_hours=_escalation_hours(category.escalation_hours),
+        field_definitions=tuple(field_definitions),
+    )
+
+
+def effective_policy_from_snapshot(
+    snapshot: Snapshot,
+    category_id: str | None,
+    taluka: str | None,
+    *,
+    policy_version_id: str | None = None,
+) -> EffectivePolicy:
+    """Pure resolver over a parsed snapshot (used by the local batch checker and apply)."""
+    if category_id is None:
+        raise LookupError("Unknown policy category")
+    category = next((row for row in snapshot.categories if row.category_id == category_id), None)
+    if category is None:
+        raise LookupError("Unknown policy category")
+    rule = None
+    if taluka is not None:
+        rule = next(
+            (
+                row
+                for row in snapshot.local_rules
+                if row.category_id == category_id and row.taluka == taluka
+            ),
+            None,
+        )
+    department_id = rule.department_id if rule is not None else category.responsible_department_id
+    department = next(
+        (row for row in snapshot.departments if row.department_id == department_id), None
+    )
+    department_name = (
+        department.department_name if department is not None else category.responsible_department
+    )
+    fields = {
+        row.field_id: FieldDefinition(
+            field_id=row.field_id,
+            prompt=row.prompt,
+            type=row.type,
+            constraint=row.constraint,
+        )
+        for row in snapshot.fields
+    }
+    return _resolve_effective_policy(
+        policy_version_id=policy_version_id or f"v{snapshot.version}",
+        category=category,
+        rule=rule,
+        department_name=department_name,
+        fields=fields,
+    )
+
+
 async def effective_policy(
     db: AsyncSession,
     version_id: str,
@@ -1352,53 +1877,21 @@ async def effective_policy(
     department_name = (
         department.department_name if department is not None else category.responsible_department
     )
-    sla_days = rule.sla_days if rule is not None else category.sla_days
-    default_assignee = (
-        f"{department_name} - Duty Officer (Demo)" if department_name else category.default_assignee
-    )
-    assignee = (
-        default_assignee if rule is not None else (category.default_assignee or default_assignee)
-    )
-    require_review = bool(
-        category.sensitive
-        or category.identity_hiding
-        or not category.auto_resolution_allowed
-        or (rule.require_review if rule is not None else False)
-    )
-
     fields = {
-        record.field_id: record
+        record.field_id: FieldDefinition(
+            field_id=record.field_id,
+            prompt=record.prompt,
+            type=record.type,
+            constraint=record.constraint,
+        )
         for record in await db.scalars(
             select(PolicyField).where(PolicyField.policy_version_id == version_id)
         )
     }
-    required_fields = tuple(category.required_fields or ())
-    field_definitions: list[FieldDefinition] = []
-    for field_id in required_fields:
-        record = fields.get(field_id)
-        if record is None:
-            raise LookupError(f"Missing field definition for {field_id}")
-        field_definitions.append(
-            FieldDefinition(
-                field_id=record.field_id,
-                prompt=record.prompt,
-                type=record.type,
-                constraint=record.constraint,
-            )
-        )
-    return EffectivePolicy(
+    return _resolve_effective_policy(
         policy_version_id=version_id,
-        department_id=department_id,
+        category=category,
+        rule=rule,
         department_name=department_name,
-        assignee=assignee,
-        sla_days=sla_days,
-        due_rule=f"filed_at + {sla_days} calendar days",
-        sensitive=bool(category.sensitive),
-        identity_hiding=bool(category.identity_hiding),
-        auto_resolution_allowed=bool(category.auto_resolution_allowed),
-        require_review=require_review,
-        required_fields=required_fields,
-        evidence_mode=category.evidence_mode,
-        escalation_hours=_escalation_hours(category.escalation_hours),
-        field_definitions=tuple(field_definitions),
+        fields=fields,
     )

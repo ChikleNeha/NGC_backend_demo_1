@@ -58,12 +58,14 @@ class AppError(Exception):
         detail: str | None = None,
         retry_after: int | None = None,
         headers: dict[str, str] | None = None,
+        extra: dict[str, object] | None = None,
     ) -> None:
         super().__init__(code.value)
         self.code = code
         self.detail = detail
         self.retry_after = retry_after
         self.headers = headers
+        self.extra = extra
 
 
 def _problem(
@@ -75,6 +77,7 @@ def _problem(
     retry_after: int | None = None,
     errors: list[dict[str, str]] | None = None,
     headers: dict[str, str] | None = None,
+    extra: dict[str, object] | None = None,
 ) -> JSONResponse:
     default_status, default_detail = ERRORS[code]
     status = status or default_status
@@ -90,6 +93,8 @@ def _problem(
     }
     if errors is not None:
         body["errors"] = errors
+    if extra:
+        body.update(extra)
 
     response_headers = {**(headers or {}), TRACE_HEADER: trace_id}
     if status in (429, 503):
@@ -113,6 +118,7 @@ def register_error_handlers(app: FastAPI) -> None:
             detail=exc.detail,
             retry_after=exc.retry_after,
             headers=exc.headers,
+            extra=exc.extra,
         )
 
     @app.exception_handler(RequestValidationError)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -28,24 +29,40 @@ from app.auth.sessions import Principal
 from app.config import Settings
 from app.db.models import (
     Category,
+    Citizen,
+    Complaint,
+    ComplaintEvent,
     Department,
     FieldAnswer,
     InformationRequest,
+    Outbox,
     PolicyCategory,
     PolicyDepartment,
     PolicyField,
     PolicyLocalRule,
     PolicyVersion,
+    Promise,
+    StaffDepartment,
     StaffUser,
+    WorkOrder,
 )
 from app.domain.demo import seed_demo
+from app.domain.intake import DraftFields, build_draft_view, start_session, update_draft
 from app.domain.policy import (
+    FieldDefinition,
     apply_snapshot,
     content_hash,
     effective_policy,
+    effective_policy_from_snapshot,
+    load_field_answers,
     parse_snapshot,
+    store_field_answers,
+    validate_field_value,
     validate_snapshot,
 )
+from app.domain.policy_check import check_policy_cases, load_snapshot_dir
+from app.domain.promises import create_promises, ledger_is_intact
+from app.domain.submit import SubmitIn, submit_complaint
 
 pytestmark = pytest.mark.asyncio
 
@@ -929,3 +946,857 @@ async def test_empty_optional_tables_reference_and_field_answer_tables_exist(
     assert await db.scalar(select(func.count()).select_from(InformationRequest)) == 0
     assert await db.scalar(select(func.count()).select_from(FieldAnswer)) == 0
     assert await db.scalar(text("SELECT 1")) == 1
+
+
+# --- Slice 1B: open cases, fields and new intake ---
+
+
+async def _make_complaint(
+    db: AsyncSession,
+    *,
+    policy_version_id: str,
+    category_id: str = "C001",
+    taluka: str = "Nanded",
+    status: str = "submitted",
+    filed_at: datetime | None = None,
+    department_id: str = "D001",
+    sensitive: int = 0,
+    identity_hidden: int = 0,
+    old_sla_days: int = 5,
+    with_promises: bool = True,
+    with_work_order: bool = True,
+) -> Complaint:
+    complaint_id = new_ulid()
+    filed = filed_at or (datetime.now(UTC) - timedelta(days=1))
+    complaint = Complaint(
+        complaint_id=complaint_id,
+        public_id=f"GRV-{uuid.uuid4().hex[:10].upper()}",
+        language="en",
+        input_mode="text",
+        text_original_enc=b"x",
+        text_key_id="v1",
+        text_masked="masked",
+        category_id=category_id,
+        department_id=department_id,
+        taluka=taluka,
+        locality="Ward 1",
+        sensitive=sensitive,
+        identity_hidden=identity_hidden,
+        status=status,
+        status_changed_at=filed,
+        filed_at=filed,
+        sla_due_at=filed + timedelta(days=old_sla_days),
+        policy_version_id=policy_version_id,
+        data_origin="synthetic_demo",
+    )
+    db.add(complaint)
+    await db.flush()
+    if with_promises:
+        await create_promises(
+            db,
+            complaint_id=complaint_id,
+            language="en",
+            filed_at=filed,
+            sla_days=old_sla_days,
+        )
+    if with_work_order:
+        db.add(
+            WorkOrder(
+                id=new_ulid(),
+                complaint_id=complaint_id,
+                department_id=department_id,
+                status="open",
+                policy_version_id=policy_version_id,
+            )
+        )
+    await db.flush()
+    return complaint
+
+
+async def _events(db: AsyncSession, complaint_id: str) -> list[ComplaintEvent]:
+    return list(
+        await db.scalars(
+            select(ComplaintEvent)
+            .where(ComplaintEvent.complaint_id == complaint_id)
+            .order_by(ComplaintEvent.event_id)
+        )
+    )
+
+
+async def _info_requests(db: AsyncSession, complaint_id: str) -> list[InformationRequest]:
+    return list(
+        await db.scalars(
+            select(InformationRequest)
+            .where(InformationRequest.complaint_id == complaint_id)
+            .order_by(InformationRequest.created_at, InformationRequest.request_id)
+        )
+    )
+
+
+async def _promises(db: AsyncSession, complaint_id: str) -> list[Promise]:
+    return list(
+        await db.scalars(
+            select(Promise).where(Promise.complaint_id == complaint_id).order_by(Promise.seq)
+        )
+    )
+
+
+async def _work_orders(db: AsyncSession, complaint_id: str) -> list[WorkOrder]:
+    return list(
+        await db.scalars(
+            select(WorkOrder)
+            .where(WorkOrder.complaint_id == complaint_id)
+            .order_by(WorkOrder.created_at, WorkOrder.id)
+        )
+    )
+
+
+async def test_field_validation_rules_exact() -> None:
+    text = FieldDefinition("landmark", "p", "text", None)
+    assert validate_field_value(text, "Main square")
+    assert not validate_field_value(text, "   ")
+    assert not validate_field_value(text, 3)
+    assert not validate_field_value(text, None)
+
+    integer = FieldDefinition("affected_sites", "p", "integer", "1..500")
+    assert validate_field_value(integer, 1)
+    assert validate_field_value(integer, 500)
+    assert not validate_field_value(integer, 0)
+    assert not validate_field_value(integer, 501)
+    assert not validate_field_value(integer, 1.0)
+    assert not validate_field_value(integer, True)
+    assert not validate_field_value(integer, "12")
+
+    boolean = FieldDefinition("recurring", "p", "boolean", None)
+    assert validate_field_value(boolean, True)
+    assert validate_field_value(boolean, False)
+    assert not validate_field_value(boolean, 1)
+    assert not validate_field_value(boolean, "true")
+
+    enum = FieldDefinition("impact", "p", "enum", "single|street|area|district")
+    assert validate_field_value(enum, "district")
+    assert not validate_field_value(enum, " district")
+    assert not validate_field_value(enum, "other")
+
+
+async def test_v2_activation_on_open_c001_case_and_replay(
+    db: AsyncSession, auth_settings: Settings
+) -> None:
+    cipher = FieldCipher.from_settings(auth_settings)
+    v1 = await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=1)
+    complaint = await _make_complaint(
+        db,
+        policy_version_id=v1.policy_version_id,
+        filed_at=filed_at,
+        status="submitted",
+    )
+    complaint_id = complaint.complaint_id
+    public_id = complaint.public_id
+    old_promises = await _promises(db, complaint.complaint_id)
+    old_resolution = next(p for p in old_promises if p.kind == "resolution")
+    old_text, old_due = old_resolution.text, old_resolution.due_at
+    old_order_id = (await _work_orders(db, complaint.complaint_id))[0].id
+
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    assert v2.status == "active"
+    assert v2.re_evaluated == 1
+
+    await db.refresh(complaint)
+    assert complaint.complaint_id == complaint_id
+    assert complaint.public_id == public_id
+    assert complaint.filed_at == filed_at
+    assert complaint.policy_version_id == v2.policy_version_id
+    assert complaint.department_id == "D021"
+    assert complaint.sla_due_at == filed_at + timedelta(days=4)
+    assert complaint.status == "submitted"
+
+    promises = await _promises(db, complaint.complaint_id)
+    assert ledger_is_intact(promises)
+    resolutions = [p for p in promises if p.kind == "resolution"]
+    assert len(resolutions) == 2
+    assert resolutions[0].promise_id == old_resolution.promise_id
+    assert resolutions[0].text == old_text
+    assert resolutions[0].due_at == old_due
+    assert resolutions[0].status == "superseded"
+    assert resolutions[0].reason == "policy_change"
+    assert resolutions[1].status == "pending"
+    assert resolutions[1].due_at == filed_at + timedelta(days=4)
+    assert resolutions[1].reason == "policy_change"
+
+    orders = await _work_orders(db, complaint.complaint_id)
+    assert len(orders) == 2
+    old_order = next(o for o in orders if o.id == old_order_id)
+    new_order = next(o for o in orders if o.id != old_order_id)
+    assert old_order.status == "superseded"
+    assert new_order.status == "open"
+    assert new_order.department_id == "D021"
+    assert new_order.policy_version_id == v2.policy_version_id
+
+    requests = await _info_requests(db, complaint.complaint_id)
+    assert len(requests) == 1
+    assert requests[0].field_ids == ["landmark"]
+    assert requests[0].reason == "missing_required"
+    assert requests[0].status == "open"
+    assert requests[0].policy_version_id == v2.policy_version_id
+    notifications = list(
+        await db.scalars(select(Outbox).where(Outbox.topic == "notification.information_request"))
+    )
+    assert any(n.payload.get("complaint_id") == complaint.complaint_id for n in notifications)
+
+    events = await _events(db, complaint.complaint_id)
+    assert sum(e.action == "policy_re_evaluated" for e in events) == 1
+    audit = next(e for e in events if e.action == "policy_re_evaluated")
+    assert audit.reason == "policy_change"
+    assert audit.detail_json is not None
+    assert audit.detail_json["missing_fields"] == ["landmark"]
+
+    # Replay is idempotent: same version row, no duplicate rows or events.
+    replay = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    assert replay.policy_version_id == v2.policy_version_id
+    assert replay.re_evaluated == 1
+    assert len(await _promises(db, complaint.complaint_id)) == len(promises)
+    assert len(await _work_orders(db, complaint.complaint_id)) == 2
+    assert len(await _info_requests(db, complaint.complaint_id)) == 1
+    assert (
+        sum(e.action == "policy_re_evaluated" for e in await _events(db, complaint.complaint_id))
+        == 1
+    )
+
+    # The loop advances idempotently through a new policy version too.
+    v3 = await apply_snapshot(db, snapshot_for("V3"), activated_by="system:test")
+    assert v3.re_evaluated == 1
+    await db.refresh(complaint)
+    assert complaint.policy_version_id == v3.policy_version_id
+    assert complaint.department_id == "D021"
+    assert complaint.sla_due_at == filed_at + timedelta(days=2)
+    requests = await _info_requests(db, complaint.complaint_id)
+    v3_requests = [r for r in requests if r.policy_version_id == v3.policy_version_id]
+    assert len(v3_requests) == 1
+    assert v3_requests[0].field_ids == ["landmark", "access_blocked"]
+    assert v3_requests[0].reason == "missing_required"
+    assert len(await _work_orders(db, complaint.complaint_id)) == 2
+    assert cipher is not None
+
+
+async def test_overdue_case_is_immediately_overdue_with_reason(db: AsyncSession) -> None:
+    v1 = await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=20)
+    complaint = await _make_complaint(db, policy_version_id=v1.policy_version_id, filed_at=filed_at)
+
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    assert v2.re_evaluated == 1
+    await db.refresh(complaint)
+    assert complaint.sla_due_at == filed_at + timedelta(days=4)
+    assert complaint.status == "submitted"
+
+    pending = [
+        p
+        for p in await _promises(db, complaint.complaint_id)
+        if p.kind == "resolution" and p.status == "pending"
+    ]
+    assert len(pending) == 1
+    assert pending[0].due_at == complaint.sla_due_at
+    assert pending[0].reason == "policy_change_overdue"
+    audit = next(
+        e for e in await _events(db, complaint.complaint_id) if e.action == "policy_re_evaluated"
+    )
+    assert audit.reason == "policy_change_overdue"
+    assert audit.detail_json is not None
+    assert audit.detail_json["overdue"] is True
+    assert audit.detail_json["overdue_reason"] == "policy_change"
+
+
+async def test_department_unchanged_has_no_duplicate_work_order(db: AsyncSession) -> None:
+    v1 = await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=1)
+    # V2 C001/Bhokar local rule keeps department D001.
+    complaint = await _make_complaint(
+        db,
+        policy_version_id=v1.policy_version_id,
+        taluka="Bhokar",
+        filed_at=filed_at,
+        department_id="D001",
+    )
+    order = (await _work_orders(db, complaint.complaint_id))[0]
+
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    assert v2.re_evaluated == 1
+    await db.refresh(complaint)
+    assert complaint.department_id == "D001"
+    assert complaint.sla_due_at == filed_at + timedelta(days=3)
+    orders = await _work_orders(db, complaint.complaint_id)
+    assert len(orders) == 1
+    assert orders[0].id == order.id
+    assert orders[0].status == "open"
+    assert orders[0].policy_version_id == v1.policy_version_id
+
+
+async def test_resolved_pending_confirmation_reevaluated_closed_rejected_untouched(
+    db: AsyncSession,
+) -> None:
+    v1 = await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=1)
+    pending = await _make_complaint(
+        db,
+        policy_version_id=v1.policy_version_id,
+        status="resolved_pending_confirmation",
+        filed_at=filed_at,
+    )
+    closed = await _make_complaint(
+        db, policy_version_id=v1.policy_version_id, status="closed", filed_at=filed_at
+    )
+    rejected = await _make_complaint(
+        db, policy_version_id=v1.policy_version_id, status="rejected", filed_at=filed_at
+    )
+
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    assert v2.re_evaluated == 1
+
+    await db.refresh(pending)
+    assert pending.status == "resolved_pending_confirmation"
+    assert pending.policy_version_id == v2.policy_version_id
+    assert pending.department_id == "D021"
+    assert pending.sla_due_at == filed_at + timedelta(days=4)
+    assert len(await _info_requests(db, pending.complaint_id)) == 1
+    assert len(await _work_orders(db, pending.complaint_id)) == 2
+
+    for untouched in (closed, rejected):
+        await db.refresh(untouched)
+        original_status = untouched.status
+        assert original_status in ("closed", "rejected")
+        assert untouched.policy_version_id == v1.policy_version_id
+        assert untouched.department_id == "D001"
+        assert untouched.sla_due_at == filed_at + timedelta(days=5)
+        assert await _info_requests(db, untouched.complaint_id) == []
+        assert len(await _work_orders(db, untouched.complaint_id)) == 1
+        assert not any(
+            e.action == "policy_re_evaluated" for e in await _events(db, untouched.complaint_id)
+        )
+
+
+async def test_v4_affected_sites_250_becomes_invalid_and_status_stays(
+    db: AsyncSession, auth_settings: Settings
+) -> None:
+    cipher = FieldCipher.from_settings(auth_settings)
+    await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    v3 = await apply_snapshot(db, snapshot_for("V3"), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=1)
+    complaint = await _make_complaint(
+        db,
+        policy_version_id=v3.policy_version_id,
+        category_id="C002",
+        status="in_progress",
+        filed_at=filed_at,
+        department_id="D001",
+    )
+    await store_field_answers(
+        db,
+        owner_type="complaint",
+        owner_id=complaint.complaint_id,
+        answers={"affected_sites": 250, "access_blocked": True},
+        cipher=cipher,
+    )
+
+    v4 = await apply_snapshot(db, snapshot_for("V4"), activated_by="system:test", cipher=cipher)
+    assert v4.re_evaluated == 1
+    await db.refresh(complaint)
+    assert complaint.status == "in_progress"
+    requests = await _info_requests(db, complaint.complaint_id)
+    v4_requests = [r for r in requests if r.policy_version_id == v4.policy_version_id]
+    assert len(v4_requests) == 1
+    assert "affected_sites" in v4_requests[0].field_ids
+    assert "days_seen" in v4_requests[0].field_ids
+    assert v4_requests[0].reason == "policy_change"
+    audit = [
+        e for e in await _events(db, complaint.complaint_id) if e.action == "policy_re_evaluated"
+    ][-1]
+    assert audit.detail_json is not None
+    assert "affected_sites" in audit.detail_json["invalid_fields"]
+    assert "days_seen" in audit.detail_json["missing_fields"]
+
+
+async def test_impact_district_valid_under_v3_v4_invalid_under_v2(
+    db: AsyncSession, auth_settings: Settings
+) -> None:
+    cipher = FieldCipher.from_settings(auth_settings)
+    v1 = await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=1)
+    complaint = await _make_complaint(
+        db,
+        policy_version_id=v1.policy_version_id,
+        category_id="C004",
+        filed_at=filed_at,
+        department_id="D002",
+    )
+    await store_field_answers(
+        db,
+        owner_type="complaint",
+        owner_id=complaint.complaint_id,
+        answers={"impact": "district", "affected_sites": 10},
+        cipher=cipher,
+    )
+
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test", cipher=cipher)
+    requests = await _info_requests(db, complaint.complaint_id)
+    v2_request = next(r for r in requests if r.policy_version_id == v2.policy_version_id)
+    assert v2_request.field_ids == ["impact"]
+    assert v2_request.reason == "invalid_answer"
+
+    v3 = await apply_snapshot(db, snapshot_for("V3"), activated_by="system:test", cipher=cipher)
+    requests = await _info_requests(db, complaint.complaint_id)
+    assert not any(r.policy_version_id == v3.policy_version_id for r in requests)
+
+    v4 = await apply_snapshot(db, snapshot_for("V4"), activated_by="system:test", cipher=cipher)
+    requests = await _info_requests(db, complaint.complaint_id)
+    v4_requests = [r for r in requests if r.policy_version_id == v4.policy_version_id]
+    assert len(v4_requests) == 1
+    assert v4_requests[0].field_ids == ["landmark"]
+    audit = [
+        e for e in await _events(db, complaint.complaint_id) if e.action == "policy_re_evaluated"
+    ][-1]
+    assert audit.detail_json is not None
+    assert audit.detail_json["invalid_fields"] == []
+
+
+async def test_sensitivity_and_identity_never_lowered(db: AsyncSession) -> None:
+    v1 = await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    filed_at = datetime.now(UTC) - timedelta(days=1)
+    # C005 gains sensitive + identity_hiding in V2; flags ratchet up.
+    c005 = await _make_complaint(
+        db, policy_version_id=v1.policy_version_id, category_id="C005", filed_at=filed_at
+    )
+    # Manually protected C001 must keep both flags through V2..V4.
+    protected = await _make_complaint(
+        db,
+        policy_version_id=v1.policy_version_id,
+        category_id="C001",
+        filed_at=filed_at,
+        sensitive=1,
+        identity_hidden=1,
+    )
+    # C014 gains identity hiding only in V2.
+    c014 = await _make_complaint(
+        db, policy_version_id=v1.policy_version_id, category_id="C014", filed_at=filed_at
+    )
+
+    await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    await db.refresh(c005)
+    await db.refresh(protected)
+    await db.refresh(c014)
+    assert (c005.sensitive, c005.identity_hidden) == (1, 1)
+    assert (protected.sensitive, protected.identity_hidden) == (1, 1)
+    assert (c014.sensitive, c014.identity_hidden) == (0, 1)
+
+    await apply_snapshot(db, snapshot_for("V3"), activated_by="system:test")
+    await apply_snapshot(db, snapshot_for("V4"), activated_by="system:test")
+    for row in (c005, protected, c014):
+        await db.refresh(row)
+    assert (c005.sensitive, c005.identity_hidden) == (1, 1)
+    assert (protected.sensitive, protected.identity_hidden) == (1, 1)
+    assert (c014.sensitive, c014.identity_hidden) == (0, 1)
+
+
+async def test_intake_draft_answers_encrypted_and_active_version_fields(
+    db: AsyncSession, auth_settings: Settings
+) -> None:
+    cipher = FieldCipher.from_settings(auth_settings)
+    await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+    citizen_id = new_ulid()
+    db.add(
+        Citizen(
+            citizen_id=citizen_id,
+            phone_hash=citizen_id,
+            phone_enc=b"x",
+            phone_key_id="v1",
+            phone_last4="0000",
+        )
+    )
+    await db.flush()
+    session, _ = await start_session(
+        db, language="en", filed_for_other=False, citizen_id=citizen_id
+    )
+    await update_draft(
+        db,
+        session,
+        DraftFields.model_validate(
+            {
+                "description": "Pothole on main road",
+                "category_id": "C001",
+                "taluka": "Nanded",
+                "locality": "Ward 1",
+                "answers": {"landmark": "Main square"},
+            }
+        ),
+        cipher,
+    )
+    view = await build_draft_view(db, session, cipher)
+    assert [f["field_id"] for f in view.required_fields] == ["landmark"]
+    assert view.required_fields[0]["prompt"] == "Nearest public landmark"
+    assert view.answers == {"landmark": "Main square"}
+    assert view.missing_required == []
+    assert view.invalid_fields == []
+    assert view.next_question_key is None
+    assert view.evidence_mode is None
+
+    raw = await db.get(FieldAnswer, ("intake", session.session_id, "landmark"))
+    assert raw is not None
+    assert b"Main square" not in raw.value_enc
+    assert "Main square" not in session.draft_json.__str__()
+    assert "answers" not in session.draft_json
+    decrypted = await load_field_answers(
+        db, owner_type="intake", owner_id=session.session_id, cipher=cipher
+    )
+    assert decrypted == {"landmark": "Main square"}
+
+    # Activating V3 updates the draft vocabulary immediately (no stale cache).
+    v3 = await apply_snapshot(db, snapshot_for("V3"), activated_by="system:test")
+    view = await build_draft_view(db, session, cipher)
+    assert [f["field_id"] for f in view.required_fields] == ["landmark", "access_blocked"]
+    assert view.missing_required == ["access_blocked"]
+    assert view.next_question_key == "access_blocked"
+    assert view.evidence_mode == "before_after"
+    assert view.answers == {"landmark": "Main square"}
+    assert v2.policy_version_id != v3.policy_version_id
+
+    await update_draft(
+        db, session, DraftFields.model_validate({"answers": {"access_blocked": "yes"}}), cipher
+    )
+    view = await build_draft_view(db, session, cipher)
+    assert view.invalid_fields == ["access_blocked"]
+    assert view.next_question_key == "access_blocked"
+
+
+async def test_submit_validates_active_fields_encrypts_answers_and_sets_policy(
+    db: AsyncSession, auth_settings: Settings
+) -> None:
+    cipher = FieldCipher.from_settings(auth_settings)
+    await apply_snapshot(db, v1_snapshot(), activated_by="system:test")
+    v2 = await apply_snapshot(db, snapshot_for("V2"), activated_by="system:test")
+
+    citizen_id = new_ulid()
+    db.add(
+        Citizen(
+            citizen_id=citizen_id,
+            phone_hash=citizen_id,
+            phone_enc=b"x",
+            phone_key_id="v1",
+            phone_last4="0000",
+        )
+    )
+    officer_id = new_ulid()
+    db.add(
+        StaffUser(
+            staff_id=officer_id,
+            email_hash=officer_id,
+            email_enc=b"x",
+            email_key_id="v1",
+            role="officer",
+        )
+    )
+    await db.flush()
+    db.add(StaffDepartment(staff_id=officer_id, department_id="D021"))
+    await db.flush()
+
+    session, _ = await start_session(
+        db, language="en", filed_for_other=False, citizen_id=citizen_id
+    )
+    base = {
+        "description": "Pothole on main road",
+        "category_id": "C001",
+        "taluka": "Nanded",
+        "locality": "Ward 1",
+    }
+    await update_draft(db, session, DraftFields.model_validate(base), cipher)
+    with pytest.raises(AppError) as missing:
+        await submit_complaint(
+            db,
+            session.session_id,
+            SubmitIn(),
+            citizen_id=citizen_id,
+            token=None,
+            cipher=cipher,
+        )
+    assert missing.value.code is ErrorCode.VALIDATION_ERROR
+    assert missing.value.extra == {
+        "missing_fields": ["landmark"],
+        "invalid_fields": [],
+    }
+
+    await update_draft(
+        db, session, DraftFields.model_validate({"answers": {"landmark": "  "}}), cipher
+    )
+    with pytest.raises(AppError) as invalid:
+        await submit_complaint(
+            db,
+            session.session_id,
+            SubmitIn(),
+            citizen_id=citizen_id,
+            token=None,
+            cipher=cipher,
+        )
+    assert invalid.value.code is ErrorCode.VALIDATION_ERROR
+    assert invalid.value.extra == {
+        "missing_fields": [],
+        "invalid_fields": ["landmark"],
+    }
+
+    await update_draft(
+        db,
+        session,
+        DraftFields.model_validate({"answers": {"landmark": "Main square"}}),
+        cipher,
+    )
+    result = await submit_complaint(
+        db,
+        session.session_id,
+        SubmitIn(),
+        citizen_id=citizen_id,
+        token=None,
+        cipher=cipher,
+    )
+    complaint = await db.scalar(select(Complaint).where(Complaint.public_id == result.public_id))
+    assert complaint is not None
+    assert complaint.policy_version_id == v2.policy_version_id
+    assert complaint.department_id == "D021"
+    assert complaint.sla_due_at == complaint.filed_at + timedelta(days=4)
+    assert complaint.status == "assigned"
+    raw = await db.get(FieldAnswer, ("complaint", complaint.complaint_id, "landmark"))
+    assert raw is not None and b"Main square" not in raw.value_enc
+    stored = await load_field_answers(
+        db, owner_type="complaint", owner_id=complaint.complaint_id, cipher=cipher
+    )
+    assert stored == {"landmark": "Main square"}
+    assert len(await _work_orders(db, complaint.complaint_id)) == 1
+    order = (await _work_orders(db, complaint.complaint_id))[0]
+    assert order.policy_version_id == v2.policy_version_id
+    assert order.department_id == "D021"
+
+
+async def test_pure_snapshot_resolver_matches_db_contract() -> None:
+    v2 = snapshot_for("V2")
+    policy = effective_policy_from_snapshot(v2, "C001", "Nanded")
+    assert policy.department_id == "D021"
+    assert policy.sla_days == 4
+    assert policy.required_fields == ("landmark",)
+    bhokar = effective_policy_from_snapshot(v2, "C001", "Bhokar")
+    assert bhokar.department_id == "D001"
+    assert bhokar.sla_days == 3
+    v4 = snapshot_for("V4")
+    c001 = effective_policy_from_snapshot(v4, "C001", "Nanded")
+    assert c001.escalation_hours == (12, 6)
+    assert c001.evidence_mode == "before_after"
+
+
+# --- Slice 1C: local policy batch checker ---
+
+
+def _write_policy_dir(tmp_path: Path, name: str) -> Path:
+    directory = tmp_path / name
+    directory.mkdir(parents=True, exist_ok=True)
+    for file_name, payload in version_files(name).items():
+        (directory / file_name).write_bytes(payload)
+    return directory
+
+
+def _write_cases(path: Path, rows: Sequence[dict[str, str]]) -> Path:
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "test_id",
+                "state",
+                "submitted_on",
+                "category_id",
+                "taluka",
+                "locality",
+                "complaint_text",
+                "answers_json",
+            ],
+            lineterminator="\r\n",
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+async def test_policy_check_handmade_csv_modes_and_sampling(tmp_path: Path) -> None:
+    directory = _write_policy_dir(tmp_path, "V2")
+    rows = [
+        {
+            "test_id": "N1",
+            "state": "NEW",
+            "submitted_on": "2026-12-29",
+            "category_id": "C001",
+            "taluka": "Ardhapur",
+            "locality": "Malegaon",
+            "complaint_text": "pothole",
+            "answers_json": json.dumps({"landmark": "Bus stand"}),
+        },
+        {
+            "test_id": "O1",
+            "state": "OPEN",
+            "submitted_on": "2026-12-20",
+            "category_id": "C002",
+            "taluka": "Biloli",
+            "locality": "Ward 1",
+            "complaint_text": "footpath",
+            "answers_json": json.dumps({"affected_sites": 280}),
+        },
+        {
+            "test_id": "N2",
+            "state": "NEW",
+            "submitted_on": "2026-12-29",
+            "category_id": "C002",
+            "taluka": "Biloli",
+            "locality": "Ward 1",
+            "complaint_text": "footpath",
+            "answers_json": json.dumps({"affected_sites": 999}),
+        },
+        {
+            "test_id": "O2",
+            "state": "OPEN",
+            "submitted_on": "2026-12-20",
+            "category_id": "C003",
+            "taluka": "Degloor",
+            "locality": "Ward 1",
+            "complaint_text": "water",
+            "answers_json": "{}",
+        },
+        {
+            "test_id": "N1",
+            "state": "NEW",
+            "submitted_on": "2026-12-29",
+            "category_id": "C001",
+            "taluka": "Ardhapur",
+            "locality": "Malegaon",
+            "complaint_text": "pothole duplicate",
+            "answers_json": json.dumps({"landmark": "Bus stand"}),
+        },
+    ]
+    cases = _write_cases(tmp_path / "cases.csv", rows)
+    snapshot = load_snapshot_dir(directory)
+
+    report = check_policy_cases(snapshot, cases, mode="both")
+    assert (report.checked, report.new_checked, report.open_checked) == (5, 3, 2)
+    assert [item.test_id for item in report.mismatches] == ["N2", "O2"]
+    assert report.exit_code == 1
+    rendered = report.render()
+    n2_line = next(line for line in rendered.splitlines() if "MISMATCH N2 " in line)
+    assert "department=D001" in n2_line
+    assert "due=2027-01-04" in n2_line
+    assert "require_review=false" in n2_line
+    assert "identity_protection=false" in n2_line
+    assert "evidence_mode=original" in n2_line
+    assert "escalation=24|12" in n2_line
+    assert "invalid=affected_sites" in n2_line
+    o2_line = next(line for line in rendered.splitlines() if "MISMATCH O2 " in line)
+    assert "missing=recurring" in o2_line
+    assert "due=2026-12-21" in o2_line
+    assert "Summary: checked=5 NEW=3 OPEN=2 mismatches=2" in rendered
+
+    new_only = check_policy_cases(snapshot, cases, mode="NEW")
+    assert (new_only.checked, new_only.new_checked, new_only.open_checked) == (3, 3, 0)
+    assert [item.test_id for item in new_only.mismatches] == ["N2"]
+    open_only = check_policy_cases(snapshot, cases, mode="open")
+    assert (open_only.checked, open_only.new_checked, open_only.open_checked) == (2, 0, 2)
+    assert [item.test_id for item in open_only.mismatches] == ["O2"]
+
+    sampled_a = check_policy_cases(snapshot, cases, mode="both", sample=2, seed=7)
+    sampled_b = check_policy_cases(snapshot, cases, mode="both", sample=2, seed=7)
+    assert sampled_a.checked == 2
+    assert sampled_a.render() == sampled_b.render()
+    empty = check_policy_cases(snapshot, cases, mode="both", sample=0)
+    assert empty.checked == 0 and empty.mismatches == ()
+    assert empty.exit_code == 0
+
+    valid_cases = _write_cases(tmp_path / "valid.csv", [rows[0], rows[1]])
+    valid_report = check_policy_cases(snapshot, valid_cases, mode="both")
+    assert valid_report.mismatches == ()
+    assert valid_report.exit_code == 0
+    assert "Summary: checked=2 NEW=1 OPEN=1 mismatches=0" in valid_report.render()
+
+
+async def test_policy_check_supplied_samples_no_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for version in ("V2", "V3", "V4"):
+        directory = POLICY_ROOT / version
+        snapshot = load_snapshot_dir(directory)
+        report = check_policy_cases(
+            snapshot,
+            directory / "policy_cases.csv",
+            mode="both",
+            sample=50,
+            seed=11,
+        )
+        assert report.checked == 50
+        assert report.new_checked + report.open_checked == 50
+        rendered = report.render()
+        assert "Summary: checked=50 " in rendered
+        for item in report.mismatches:
+            line = item.line()
+            for key in (
+                "department=",
+                "due=",
+                "require_review=",
+                "identity_protection=",
+                "evidence_mode=",
+                "escalation=",
+                "missing=",
+                "invalid=",
+            ):
+                assert key in line
+        new_sample = check_policy_cases(
+            snapshot, directory / "policy_cases.csv", mode="NEW", sample=10, seed=3
+        )
+        assert new_sample.checked == 10 and new_sample.open_checked == 0
+        open_sample = check_policy_cases(
+            snapshot, directory / "policy_cases.csv", mode="OPEN", sample=10, seed=3
+        )
+        assert open_sample.checked == 10 and open_sample.new_checked == 0
+
+    # CLI dispatch must not initialise a DB engine.
+    import app.cli as cli
+
+    def forbidden_engine(*args: object, **kwargs: object) -> object:
+        raise AssertionError("policy-check must not create a DB engine")
+
+    monkeypatch.setattr(cli, "create_db_engine", forbidden_engine)
+    directory = _write_policy_dir(tmp_path, "V2")
+    rows = [
+        {
+            "test_id": "N2",
+            "state": "NEW",
+            "submitted_on": "2026-12-29",
+            "category_id": "C002",
+            "taluka": "Biloli",
+            "locality": "Ward 1",
+            "complaint_text": "footpath",
+            "answers_json": json.dumps({"affected_sites": 999}),
+        }
+    ]
+    cases = _write_cases(tmp_path / "bad.csv", rows)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "python -m app.cli",
+            "policy-check",
+            "--version-dir",
+            str(directory),
+            "--cases",
+            str(cases),
+            "--mode",
+            "NEW",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "MISMATCH N2 " in captured.out
+    assert "Summary: checked=1" in captured.out

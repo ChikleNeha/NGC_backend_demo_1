@@ -82,6 +82,25 @@ def _report_line(report: SeedReport) -> str:
     )
 
 
+def _run_policy_check(args: argparse.Namespace) -> int:
+    from app.domain.policy_check import check_policy_cases, load_snapshot_dir
+
+    try:
+        snapshot = load_snapshot_dir(Path(args.version_dir))
+        report = check_policy_cases(
+            snapshot,
+            Path(args.cases),
+            mode=args.mode,
+            sample=args.sample,
+            seed=args.seed,
+        )
+    except (OSError, ValueError) as error:
+        print(f"policy-check: {error}", file=sys.stderr)
+        return 2
+    print(report.render())
+    return report.exit_code
+
+
 async def _run(args: argparse.Namespace) -> str:
     settings = get_settings()
     configure_logging()
@@ -129,7 +148,19 @@ def main() -> None:
     seed.add_argument("--datasets", default=str(DEFAULT_DATASETS))
     reset = commands.add_parser("reset")
     reset.add_argument("--datasets", default=str(DEFAULT_DATASETS))
+    check = commands.add_parser("policy-check")
+    check.add_argument("--version-dir", required=True)
+    check.add_argument("--cases", required=True)
+    check.add_argument("--mode", default="both")
+    check.add_argument("--sample", type=int, default=None)
+    check.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
+
+    if args.command == "policy-check":
+        code = _run_policy_check(args)
+        if code:
+            sys.exit(code)
+        return
 
     try:
         message = asyncio.run(_run(args))

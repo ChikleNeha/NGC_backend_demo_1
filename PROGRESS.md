@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 4 (Intelligence) - in progress
-Current module: Ext1 Slice 1A policy snapshots, validation and activation - complete; next E1B open cases, fields and new intake (deferred)
+Current module: Ext1 Slice 1B open cases, fields and new intake - complete; Ext1 Slice 1C local policy batch checker - complete; next E1C demo walkthrough / E2/E4 follow-ups
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -69,7 +69,42 @@ Rule: one module per chat. At its end, update this file for the next one.
   CSVs and the 800 history rows are untouched. Verified: `uv run alembic upgrade head`
   at `0013 (head)`; `uv run pytest tests/test_ext1_policy.py -q` 15 passed; full
   `uv run pytest -q` 1159 passed, 59 skipped, 7 deselected; `uv run ruff check .`,
-  `uv run ruff format --check .` and `uv run mypy` pass. Slice 1B and 1C remain open.
+  `uv run ruff format --check .` and `uv run mypy` pass.
+- Ext1 Slice 1B (Extensions): open-case re-evaluation, field validation, intake answers,
+  information requests and promise/work-order supersession. Field validation is exact per
+  addendum A3 (trimmed nonempty text, whole JSON number and not bool in inclusive range,
+  JSON boolean only, exact enum without trimming). `apply_snapshot` now re-evaluates every
+  complaint with `policy_version_id IS NOT NULL` and `status NOT IN ('closed','rejected')`
+  in the activation transaction: keeps id/public id/filed_at/history, sets the new
+  `policy_version_id` and `filed_at + effective SLA` due date, supersedes the old pending
+  resolution promise without rewriting it and appends a new `resolution` promise with
+  reason `policy_change` (or `policy_change_overdue` when already past due), supersedes and
+  recreates work orders only when the department changes (unique complaint + policy
+  version), decrypts and revalidates stored answers, creates `information_requests` rows
+  plus `notification.information_request` outbox notification for missing/invalid answers
+  without moving status to `awaiting_info`, ratchets sensitivity/identity flags up only,
+  and writes `policy_re_evaluated` audit events with codes/counts only. Replay and
+  concurrent activation stay idempotent. New intake draft view additively returns
+  `required_fields` definitions, current answers, `missing_required`, `invalid_fields`,
+  `next_question_key` and `evidence_mode`; PATCH accepts `answers` stored encrypted via
+  `FieldCipher` with AAD `field_answer:{owner_type}:{owner_id}:{field_id}` (never in draft
+  JSON/logs); submit validates active required definitions, returns 422 with
+  `missing_fields`/`invalid_fields`, and on success sets `complaint.policy_version_id`,
+  copies encrypted answers and uses effective routing. Verified:
+  `uv run pytest tests/test_ext1_policy.py -q` 28 passed (15 Slice 1A + 13 Slice 1B/1C);
+  full `uv run pytest -q` 1178 passed, 59 skipped, 7 deselected; ruff check/format and mypy
+  pass.
+- Ext1 Slice 1C (Extensions): local `uv run python -m app.cli policy-check --version-dir
+  <dir> --cases <csv> [--mode NEW|OPEN|both] [--sample N] [--seed N]`. `app/domain/
+  policy_check.py` loads the four supplied snapshot CSVs through `parse_snapshot`
+  (schema-validated, no DB/engine init), reuses `effective_policy_from_snapshot` and
+  `evaluate_field_answers`/`validate_field_value`, reads `policy_cases.csv` read-only with
+  no dedup, DB writes or model calls, reports deterministic mismatches for department, due
+  date, review requirement, identity protection, field validity, evidence mode and
+  escalation windows plus a summary count, and exits non-zero on mismatch (2 on input
+  errors). Tests cover a hand-made CSV with modes/sampling/duplicates and deterministic
+  samples of <=50 rows from supplied V2/V3/V4 `policy_cases.csv`; no supplied rows were
+  ingested or persisted.
 - Ext2 (Extensions): adversarial input guard and name/address masking. Migration 0012 adds
   `security_flags` (source_type/source_id index, one row per detected rule) and
   `SecurityFlag`; `app/domain/guard.py` detects en/hi/mr/Hinglish injection rules with
@@ -358,6 +393,17 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   through seed_demo
 - tests/test_ext1_policy.py; updated tests/test_models.py expected table set
 
+## Key files (Ext1 Slice 1B/1C)
+- app/domain/policy.py (field validation, encrypted field answers, effective resolver,
+  open-case re-evaluation, apply_snapshot re-evaluation wiring)
+- app/domain/promises.py (supersede pending resolution, append chained resolution promise)
+- app/domain/routing.py (policy-aware route/assign, work-order policy version, flag ratchet)
+- app/domain/intake.py, app/domain/submit.py, app/api/intake.py, app/api/errors.py
+- app/domain/notifications.py (notification.information_request topic/template/handler)
+- app/api/admin_policy.py, app/domain/demo.py (cipher wiring)
+- app/domain/policy_check.py, app/cli.py (policy-check command)
+- tests/test_ext1_policy.py; updated tests/test_intake_api.py, tests/test_workers.py
+
 ## Key files (Ext2)
 - migrations/versions/0012_security_flags.py; app/db/models/security.py (SecurityFlag)
 - app/domain/guard.py (scan_text, normalize_text, flag_injection, guard_text,
@@ -475,6 +521,19 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   Version log uses `id` (alias of `policy_version_id` in persistence), newest first, with
   error count; detail returns `errors_json` and snapshot counts (`snapshot_summary`, with
   `snapshot` alias).
+- Ext1 Slice 1B: re-evaluation filters to complaints with a non-null `policy_version_id` so
+  legacy/unseeded rows stay untouched; `policy_change_overdue` is the new promise/audit
+  reason when the recomputed due date is already past, old superseded promises keep reason
+  `policy_change`; information-request notifications use new topic
+  `notification.information_request`; `apply_snapshot` accepts an optional `FieldCipher`
+  and falls back to settings only when answer rows need decrypting; legacy routing path
+  remains when no active snapshot/policy version exists; activation additively inserts
+  missing legacy department/category reference rows needed for FKs without modifying
+  existing rows; draft response additive fields are included in existing API assertions.
+- Ext1 Slice 1C: `policy-check` dispatches before settings/DB engine creation; mode is
+  case-insensitive (`NEW`/`OPEN`/`both`); sampling is deterministic with `--seed` and
+  selects uniformly from rows after `--mode` filtering; input errors exit 2, mismatches
+  exit 1; all output lines are compact single-line records with a final Summary line.
 - Ext2: `security_flags` stores one row per detected rule (sharing the same score and keyed
   HMAC `text_hash`); audit detail for `injection_flagged` has `rule_ids`, `score` and
   `text_hash` only. Guard hashing uses the existing `PHONE_PEPPER` with purpose
@@ -516,17 +575,11 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   deployment (O3), staff domains (O5), SMS provider (O4), internal service token, security
   headers, 64 KB body limit, fail-open read limiter, row level security; behind a proxy set
   `FORWARDED_ALLOW_IPS`.
-- Ext1 Slice 1B deferred/open: open-case re-evaluation on activation (status NOT IN
-  `closed`/`rejected`, including `resolved_pending_confirmation`), encrypted field
-  validation/answers, new intake PATCH/submit answers and 422 missing/invalid fields,
-  information requests and notifications, promise superseding with `policy_change`
-  reason, work-order supersession and duplicate prevention, sensitivity/identity ratchet
-  (never lower flags), plus 1B tests. Do not move cases to `awaiting_info` for policy
-  answers.
-- Ext1 Slice 1C deferred/open: `policy-check` CLI/batch checker against
-  `policy_cases.csv` using the same `effective_policy`/field validation, with
-  `--version-dir`, `--cases`, `--mode`, `--sample`, `--seed`; no DB writes,
-  deduplication or model calls, and never ingest those rows.
+- Ext1 exit demo/E1C: the full scripted walkthrough (V1 open pothole -> V2 -> invalid V3
+  variants rejected -> valid V3 -> V4 with version log and no duplicate work order) is
+  covered piecewise by `tests/test_ext1_policy.py` but has not yet been recorded as a
+  single end-to-end demo run/script. Ext1 slices 1A, 1B and 1C are otherwise complete; do
+  not start E2/E4 follow-ups or other extensions as part of Ext1.
 - Ext2/E4 follow-ups when assistant/retrieval/evidence modules exist: call
   `guard_retrieved_text`/`prepare_untrusted_for_model`/`wrap_untrusted` at assistant and
   retrieval boundaries and decide whether `confirm_with_classifier` should be invoked

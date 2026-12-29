@@ -16,8 +16,9 @@ from app.db.models.identity import Citizen
 from app.db.models.outbox import Outbox
 from app.db.models.reference import Category
 from app.domain.guard import guard_text
-from app.domain.intake import draft_view, open_session
+from app.domain.intake import build_draft_view, open_session, resolve_active_policy
 from app.domain.masking import mask_text
+from app.domain.policy import store_field_answers
 from app.domain.routing import change_status, route
 from app.domain.sensitivity import SEEN_KEY, Flags, screen
 from app.domain.state_machine import Actor, Status
@@ -73,10 +74,19 @@ async def submit_complaint(
     settings: Settings | None = None,
 ) -> SubmitOut:
     session = await open_session(db, session_id, citizen_id=citizen_id, token=token)
-    view = draft_view(session, cipher)
-    if view.missing_required:
+    view = await build_draft_view(db, session, cipher)
+    if view.missing_required or view.invalid_fields:
+        if view.missing_required:
+            detail = "Missing: " + ", ".join(view.missing_required) + "."
+        else:
+            detail = "Some answers are invalid."
         raise AppError(
-            ErrorCode.VALIDATION_ERROR, "Missing: " + ", ".join(view.missing_required) + "."
+            ErrorCode.VALIDATION_ERROR,
+            detail,
+            extra={
+                "missing_fields": view.missing_required,
+                "invalid_fields": view.invalid_fields,
+            },
         )
     for_other = bool(session.filed_for_other) or body.filed_for_other
     if for_other and not body.consent_confirmed:
@@ -85,12 +95,21 @@ async def submit_complaint(
         )
 
     category_id = view.draft.get("category_id")
+    if not isinstance(category_id, str):
+        category_id = None
     category = await db.get(Category, category_id) if category_id else None
-    seen = Flags.from_json(session.draft_json.get(SEEN_KEY))
-    screening = screen(
-        seen,
-        Flags(bool(category.sensitive), bool(category.identity_hiding)) if category else None,
+    taluka = view.draft.get("taluka")
+    version, policy = await resolve_active_policy(
+        db, category_id, taluka if isinstance(taluka, str) else None
     )
+    seen = Flags.from_json(session.draft_json.get(SEEN_KEY))
+    if policy is not None:
+        category_flags: Flags | None = Flags(policy.sensitive, policy.identity_hiding)
+    elif category is not None:
+        category_flags = Flags(bool(category.sensitive), bool(category.identity_hiding))
+    else:
+        category_flags = None
+    screening = screen(seen, category_flags)
 
     now = datetime.now(UTC)
     complaint_id = new_ulid()
@@ -107,7 +126,7 @@ async def submit_complaint(
         text_original_enc=original.blob,
         text_key_id=original.key_id,
         text_masked=mask_text(description),
-        category_id=category.category_id if category else None,
+        category_id=category_id,
         taluka=view.draft["taluka"],
         locality=view.draft["locality"],
         sensitive=int(screening.flags.sensitive),
@@ -117,6 +136,7 @@ async def submit_complaint(
         status=Status.DRAFT.value,
         status_changed_at=now,
         filed_at=now,
+        policy_version_id=version.policy_version_id if version is not None else None,
     )
     db.add(complaint)
 
@@ -126,6 +146,14 @@ async def submit_complaint(
         citizen.email_enc, citizen.email_key_id = sealed.blob, sealed.key_id
 
     await db.flush()
+    if view.answers:
+        await store_field_answers(
+            db,
+            owner_type="complaint",
+            owner_id=complaint_id,
+            answers=view.answers,
+            cipher=cipher,
+        )
     for free_text in (description, view.draft["taluka"], view.draft["locality"]):
         await guard_text(
             db,
@@ -136,7 +164,7 @@ async def submit_complaint(
             settings=settings,
         )
     await change_status(db, complaint, Status.SUBMITTED, Actor.CITIZEN, actor_id=citizen_id)
-    await route(db, complaint, screening, seen)
+    await route(db, complaint, screening, seen, policy=policy)
 
     session.status = "submitted"
     db.add(

@@ -16,7 +16,7 @@ from app.auth.rate_limit import Rule
 from app.domain.intake import (
     DraftFields,
     DraftView,
-    draft_view,
+    build_draft_view,
     open_session,
     start_session,
     update_draft,
@@ -39,8 +39,12 @@ class StartIn(BaseModel):
 
 class DraftOut(BaseModel):
     draft: dict[str, Any]
+    required_fields: list[dict[str, Any]]
+    answers: dict[str, Any]
     missing_required: list[str]
+    invalid_fields: list[str]
     next_question_key: str | None
+    evidence_mode: str | None
 
 
 class StartOut(DraftOut):
@@ -51,8 +55,12 @@ class StartOut(DraftOut):
 def _draft_out(view: DraftView) -> DraftOut:
     return DraftOut(
         draft=view.draft,
+        required_fields=view.required_fields,
+        answers=view.answers,
         missing_required=view.missing_required,
+        invalid_fields=view.invalid_fields,
         next_question_key=view.next_question_key,
+        evidence_mode=view.evidence_mode,
     )
 
 
@@ -85,13 +93,17 @@ async def start_intake(
         filed_for_other=body.filed_for_other,
         citizen_id=principal.subject_id if principal else None,
     )
-    view = draft_view(intake, _cipher(auth))
+    view = await build_draft_view(db, intake, _cipher(auth))
     out = StartOut(
         session_id=intake.session_id,
         intake_token=token,
         draft=view.draft,
+        required_fields=view.required_fields,
+        answers=view.answers,
         missing_required=view.missing_required,
+        invalid_fields=view.invalid_fields,
         next_question_key=view.next_question_key,
+        evidence_mode=view.evidence_mode,
     )
     return await entry.finish(201, out)
 
@@ -116,8 +128,9 @@ async def edit_intake(
     )
     cipher = _cipher(auth)
     await update_draft(db, intake, body, cipher, settings=auth.settings)
+    view = await build_draft_view(db, intake, cipher)
     await db.commit()
-    return _draft_out(draft_view(intake, cipher))
+    return _draft_out(view)
 
 
 @router.post("/sessions/{session_id}/submit", response_model=SubmitOut)

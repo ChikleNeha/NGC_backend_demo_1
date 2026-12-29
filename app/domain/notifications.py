@@ -30,6 +30,7 @@ from app.domain.audit import Detail, append_event
 
 TOPIC_SUBMITTED = "notification.complaint_submitted"
 TOPIC_PROMISE_BROKEN = "notification.promise_broken"
+TOPIC_INFORMATION_REQUEST = "notification.information_request"
 TOPIC_DEPARTMENT_REASSIGNED = "department.reassigned"
 TOPIC_OUTBOX_DEAD = "admin_alert.outbox_dead"
 
@@ -43,6 +44,11 @@ CITIZEN_TEMPLATES: dict[str, dict[str, str]] = {
         "en": "We missed a promise on complaint {public_id}. Sign in to see what happens next.",
         "mr": "तक्रार {public_id} वरील एक वचन आम्ही पाळू शकलो नाही. पुढील माहितीसाठी साइन इन करा.",
         "hi": "शिकायत {public_id} से जुड़ा एक वादा हम निभा नहीं सके। आगे की जानकारी के लिए साइन इन करें।",
+    },
+    "information_request": {
+        "en": "Complaint {public_id} needs more information. Sign in to respond.",
+        "mr": "तक्रार {public_id} साठी अधिक माहिती आवश्यक आहे. उत्तर देण्यासाठी साइन इन करा.",
+        "hi": "शिकायत {public_id} के लिए अधिक जानकारी चाहिए। उत्तर देने के लिए साइन इन करें।",
     },
 }
 
@@ -370,6 +376,8 @@ async def handle_outbox_topic(
         return await _notify_citizen(db, row, template_key="complaint_submitted", sender=adapter)
     if row.topic == TOPIC_PROMISE_BROKEN:
         return await _notify_citizen(db, row, template_key="promise_broken", sender=adapter)
+    if row.topic == TOPIC_INFORMATION_REQUEST:
+        return await _notify_citizen(db, row, template_key="information_request", sender=adapter)
     if row.topic == TOPIC_DEPARTMENT_REASSIGNED:
         return await _notify_department(db, row, sender=adapter)
     raise UnhandledTopicError(row.topic)

@@ -135,10 +135,18 @@ async def test_anonymous_start_returns_token_and_replays(client: AsyncClient, db
         "session_id",
         "intake_token",
         "draft",
+        "required_fields",
+        "answers",
         "missing_required",
+        "invalid_fields",
         "next_question_key",
+        "evidence_mode",
     }
     assert first["draft"] == {}
+    assert first["required_fields"] == []
+    assert first["answers"] == {}
+    assert first["invalid_fields"] == []
+    assert first["evidence_mode"] is None
     assert first["missing_required"] == ["description", "taluka", "locality"]
     assert first["next_question_key"] == "ask_description"
     assert isinstance(first["intake_token"], str)
@@ -196,8 +204,12 @@ async def test_anonymous_patch_then_bind_on_first_sign_in(
     assert response.status_code == 200
     assert response.json() == {
         "draft": FORMS,
+        "required_fields": [],
+        "answers": {},
         "missing_required": [],
+        "invalid_fields": [],
         "next_question_key": None,
+        "evidence_mode": None,
     }
 
     extra = await client.patch(

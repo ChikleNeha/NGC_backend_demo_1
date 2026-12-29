@@ -15,9 +15,18 @@ from app.api.errors import AppError, ErrorCode
 from app.auth.crypto import FieldCipher, constant_time_equals, new_token, new_ulid, token_hash
 from app.config import Settings
 from app.db.models.complaint import IntakeSession
+from app.db.models.policy import PolicyCategory, PolicyVersion
 from app.db.models.reference import Category
 from app.domain.guard import guard_text
 from app.domain.masking import mask_text
+from app.domain.policy import (
+    EffectivePolicy,
+    active_policy_version,
+    effective_policy,
+    evaluate_field_answers,
+    load_field_answers,
+    store_field_answers,
+)
 from app.domain.sensitivity import SEEN_KEY, Flags
 
 # Spec 8.1: a draft lasts until submit or expiry (24 hours). M6 purges abandoned
@@ -43,12 +52,17 @@ class DraftFields(BaseModel):
     locality: Place | None = None
     started_on: date | None = None
     affected_count: Annotated[int, Field(ge=1, le=1_000_000)] | None = None
+    answers: dict[str, Any] | None = None
 
 
 class DraftView(BaseModel):
     draft: dict[str, Any]
+    required_fields: list[dict[str, Any]] = Field(default_factory=list)
+    answers: dict[str, Any] = Field(default_factory=dict)
     missing_required: list[str]
+    invalid_fields: list[str] = Field(default_factory=list)
     next_question_key: str | None
+    evidence_mode: str | None = None
 
 
 def _context(session_id: str) -> str:
@@ -122,7 +136,7 @@ async def update_draft(
     settings: Settings | None = None,
 ) -> None:
     """Apply changes to a session returned by open_session."""
-    changes = fields.model_dump(mode="json", exclude_none=True)
+    changes = fields.model_dump(mode="json", exclude_none=True, exclude={"answers"})
     draft = dict(session.draft_json)
 
     description = changes.pop("description", None)
@@ -142,13 +156,25 @@ async def update_draft(
         raise AppError(ErrorCode.VALIDATION_ERROR, "The start date can't be in the future.")
 
     if category_id := changes.get("category_id"):
-        category = await db.get(Category, category_id)
-        if category is None:
+        policy_category = None
+        version = await active_policy_version(db)
+        if version is not None:
+            policy_category = await db.get(PolicyCategory, (version.policy_version_id, category_id))
+        category = await db.get(Category, category_id) if policy_category is None else None
+        if policy_category is None and category is None:
             raise AppError(ErrorCode.VALIDATION_ERROR, "Unknown category.")
         # Flags only ratchet up. The client never writes SEEN_KEY.
-        seen = Flags.from_json(draft.get(SEEN_KEY)) | Flags(
-            bool(category.sensitive), bool(category.identity_hiding)
+        sensitive = (
+            bool(policy_category.sensitive)
+            if policy_category is not None
+            else bool(category.sensitive)  # type: ignore[union-attr]
         )
+        identity_hiding = (
+            bool(policy_category.identity_hiding)
+            if policy_category is not None
+            else bool(category.identity_hiding)  # type: ignore[union-attr]
+        )
+        seen = Flags.from_json(draft.get(SEEN_KEY)) | Flags(sensitive, identity_hiding)
         draft[SEEN_KEY] = seen.to_json()
 
     for name in ("taluka", "locality"):
@@ -163,6 +189,14 @@ async def update_draft(
             changes[name] = mask_text(changes[name])
 
     session.draft_json = draft | changes
+    if fields.answers is not None:
+        await store_field_answers(
+            db,
+            owner_type="intake",
+            owner_id=session.session_id,
+            answers=fields.answers,
+            cipher=cipher,
+        )
     await db.flush()
 
 
@@ -174,15 +208,73 @@ def read_description(session: IntakeSession, cipher: FieldCipher) -> str | None:
     )
 
 
-def draft_view(session: IntakeSession, cipher: FieldCipher) -> DraftView:
+async def resolve_active_policy(
+    db: AsyncSession, category_id: str | None, taluka: str | None
+) -> tuple[PolicyVersion | None, EffectivePolicy | None]:
+    version = await active_policy_version(db)
+    if version is None or category_id is None:
+        return version, None
+    try:
+        policy = await effective_policy(db, version.policy_version_id, category_id, taluka)
+    except LookupError:
+        return version, None
+    return version, policy
+
+
+async def build_draft_view(
+    db: AsyncSession, session: IntakeSession, cipher: FieldCipher
+) -> DraftView:
+    draft = session.draft_json
+    category_id = draft.get("category_id")
+    taluka = draft.get("taluka")
+    _, policy = await resolve_active_policy(
+        db,
+        category_id if isinstance(category_id, str) else None,
+        taluka if isinstance(taluka, str) else None,
+    )
+    answers = await load_field_answers(
+        db, owner_type="intake", owner_id=session.session_id, cipher=cipher
+    )
+    return draft_view(session, cipher, answers=answers, policy=policy)
+
+
+def draft_view(
+    session: IntakeSession,
+    cipher: FieldCipher,
+    *,
+    answers: dict[str, Any] | None = None,
+    policy: EffectivePolicy | None = None,
+) -> DraftView:
     """For the owner only. Server keys such as the seen flags are never included."""
     draft = {k: v for k, v in session.draft_json.items() if not k.startswith("_")}
     if description := read_description(session, cipher):
         draft["description"] = description
+    current_answers = dict(answers or {})
 
     missing = [name for name in ("description", "taluka", "locality") if not draft.get(name)]
+    policy_missing: list[str] = []
+    invalid: list[str] = []
+    definitions = policy.field_definitions if policy is not None else ()
+    if policy is not None:
+        policy_missing, invalid = evaluate_field_answers(definitions, current_answers)
+    all_missing = missing + policy_missing
+
     if "description" in missing:
         next_key: str | None = "ask_description"
+    elif missing:
+        next_key = "ask_locality"  # one question covers taluka too
+    elif policy_missing:
+        next_key = policy_missing[0]
+    elif invalid:
+        next_key = invalid[0]
     else:
-        next_key = "ask_locality" if missing else None  # one question covers taluka too
-    return DraftView(draft=draft, missing_required=missing, next_question_key=next_key)
+        next_key = None
+    return DraftView(
+        draft=draft,
+        required_fields=[definition.to_json() for definition in definitions],
+        answers=current_answers,
+        missing_required=all_missing,
+        invalid_fields=invalid,
+        next_question_key=next_key,
+        evidence_mode=policy.evidence_mode if policy is not None else None,
+    )
