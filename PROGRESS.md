@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 4 (Intelligence) - in progress
-Current module: Ext2 adversarial input guard and name/address masking - complete; next E3
+Current module: Ext1 Slice 1A policy snapshots, validation and activation - complete; next E1B open cases, fields and new intake (deferred)
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -47,6 +47,29 @@ Rule: one module per chat. At its end, update this file for the next one.
   idempotency, retention and audit real-time fields stay on real time. Verified:
   `tests/test_ext0_clock.py` 12 passed; migration upgrade/downgrade/check tests pass;
   full suite 1095 passed, 59 skipped, 7 live deselected; ruff check/format and mypy pass.
+- Ext1 Slice 1A (Extensions): versioned policy snapshots, validation and activation.
+  Migration `0013_policy_snapshots` (revision `0013`, down_revision `0012`) adds
+  `policy_versions`, `policy_departments`, `policy_categories`, `policy_local_rules`,
+  `policy_fields`, `information_requests`, `field_answers`, additive
+  `complaints.policy_version_id`, `work_orders.policy_version_id`,
+  `promises.reason` and the `superseded` promise status, with A3 constraints/indexes
+  (one partial-unique active version, unique non-rejected version and content hash,
+  FKs/cascades). `app/domain/policy.py` provides `parse_snapshot`, `validate_snapshot`,
+  `content_hash`, `apply_snapshot` and `effective_policy` (local-rule override,
+  department duty-officer assignee, protection-preserving `require_review`, `24|12`
+  escalation default, `filed_at + SLA` due). `app/api/admin_policy.py` adds
+  admin/step-up/idempotent multipart `POST /v1/admin/policy/apply` (four CSVs + version;
+  rejects `policy_cases.csv`/unknown files; 200/422 shapes; no row/citizen text) and
+  `GET /v1/admin/policy/versions` and `/versions/{id}`. Seed/CLI builds V1 from the
+  three original CSVs with empty local rules/fields and null evidence/escalation, and a
+  repeat seed reuses the same V1 by version+hash. `GET /v1/reference/categories` uses
+  the active snapshot additively (`required_fields` objects, `evidence_mode`,
+  `policy_version`) with the legacy reference-table fallback when no snapshot exists;
+  cache is keyed by active policy version id and invalidated on activation. Supplied
+  CSVs and the 800 history rows are untouched. Verified: `uv run alembic upgrade head`
+  at `0013 (head)`; `uv run pytest tests/test_ext1_policy.py -q` 15 passed; full
+  `uv run pytest -q` 1159 passed, 59 skipped, 7 deselected; `uv run ruff check .`,
+  `uv run ruff format --check .` and `uv run mypy` pass. Slice 1B and 1C remain open.
 - Ext2 (Extensions): adversarial input guard and name/address masking. Migration 0012 adds
   `security_flags` (source_type/source_id index, one row per detected rule) and
   `SecurityFlag`; `app/domain/guard.py` detects en/hi/mr/Hinglish injection rules with
@@ -322,6 +345,19 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
 - app/api/admin_demo.py (router mounted in app/main.py)
 - tests/test_ext0_clock.py; updated tests/test_models.py expected table set
 
+## Key files (Ext1 Slice 1A)
+- migrations/versions/0013_policy_snapshots.py (revision `0013`, down_revision `0012`)
+- app/db/models/policy.py (PolicyVersion, PolicyDepartment, PolicyCategory,
+  PolicyLocalRule, PolicyField, InformationRequest, FieldAnswer); additive columns in
+  app/db/models/complaint.py; exports in app/db/models/__init__.py
+- app/domain/policy.py (parse_snapshot, validate_snapshot, content_hash, apply_snapshot,
+  effective_policy, active-snapshot reference cache helpers)
+- app/api/admin_policy.py (router mounted in app/main.py); app/api/reference.py active
+  snapshot switch with legacy fallback
+- app/domain/demo.py seed V1 policy (and reset clears policy tables); app/cli.py reuse
+  through seed_demo
+- tests/test_ext1_policy.py; updated tests/test_models.py expected table set
+
 ## Key files (Ext2)
 - migrations/versions/0012_security_flags.py; app/db/models/security.py (SecurityFlag)
 - app/domain/guard.py (scan_text, normalize_text, flag_injection, guard_text,
@@ -426,6 +462,19 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   losing Redis never blocks filing. OpenRouter always sends ZDR routing and blocks free
   variants for real/sensitive data. Langfuse exporter is optional, masked-only, and timeout
   isolated.
+- Ext1 Slice 1A: parser accepts UTF-8 CSV with or without a BOM (supplied snapshots
+  include BOM), strips it when present, rejects invalid UTF-8/NUL as `bad_encoding`, and
+  keeps exact prompts/field IDs. Validation is pure and reports structured
+  `{file,row,column,code,message}` errors without row text; rejected attempts are stored
+  as `policy_versions.status='rejected'` with `errors_json` and no snapshot rows.
+  Activation is one transaction under a policy-head advisory lock; same version+hash
+  non-rejected replay returns the existing row; active+1 order is enforced; old active is
+  marked `superseded`; audit action `policy_activated` has IDs/codes only; cache is keyed
+  by active policy version and validated on request. Seed V1 uses the three original CSVs
+  plus empty local-rule/field files; supplied `policy_cases.csv` is never accepted.
+  Version log uses `id` (alias of `policy_version_id` in persistence), newest first, with
+  error count; detail returns `errors_json` and snapshot counts (`snapshot_summary`, with
+  `snapshot` alias).
 - Ext2: `security_flags` stores one row per detected rule (sharing the same score and keyed
   HMAC `text_hash`); audit detail for `injection_flagged` has `rule_ids`, `score` and
   `text_hash` only. Guard hashing uses the existing `PHONE_PEPPER` with purpose
@@ -467,10 +516,24 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   deployment (O3), staff domains (O5), SMS provider (O4), internal service token, security
   headers, 64 KB body limit, fail-open read limiter, row level security; behind a proxy set
   `FORWARDED_ALLOW_IPS`.
-- Ext2 follow-up when assistant/retrieval modules exist: call `guard_retrieved_text`/
-  `prepare_untrusted_for_model`/`wrap_untrusted` at those boundaries and decide whether
-  `confirm_with_classifier` should be invoked automatically (currently explicit helper;
-  intake/submit remain model-free). Masking prefers labelled false negatives.
+- Ext1 Slice 1B deferred/open: open-case re-evaluation on activation (status NOT IN
+  `closed`/`rejected`, including `resolved_pending_confirmation`), encrypted field
+  validation/answers, new intake PATCH/submit answers and 422 missing/invalid fields,
+  information requests and notifications, promise superseding with `policy_change`
+  reason, work-order supersession and duplicate prevention, sensitivity/identity ratchet
+  (never lower flags), plus 1B tests. Do not move cases to `awaiting_info` for policy
+  answers.
+- Ext1 Slice 1C deferred/open: `policy-check` CLI/batch checker against
+  `policy_cases.csv` using the same `effective_policy`/field validation, with
+  `--version-dir`, `--cases`, `--mode`, `--sample`, `--seed`; no DB writes,
+  deduplication or model calls, and never ingest those rows.
+- Ext2/E4 follow-ups when assistant/retrieval/evidence modules exist: call
+  `guard_retrieved_text`/`prepare_untrusted_for_model`/`wrap_untrusted` at assistant and
+  retrieval boundaries and decide whether `confirm_with_classifier` should be invoked
+  automatically (currently explicit helper; intake/submit remain model-free). E4
+  evidence uploads must guard filenames/photo metadata and never send sealed text to a
+  model. Masking remains conservative with labelled false negatives (en/hi/mr/Hinglish
+  name/address rules and landmark masking only when enabled).
 - Check Hindi and Marathi promise wording; verify phrasing in all citizen templates.
 - Phase 4: graph resume after review decisions.
 - Phase 6: category text index with en/mr/hi aliases (spec 11.1); row-level hash/version

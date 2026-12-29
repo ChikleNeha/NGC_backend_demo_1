@@ -27,6 +27,7 @@ from app.db.models import (
 )
 from app.domain.ingest import SYNTHETIC_ORIGIN, IngestKind, ingest_csv
 from app.domain.masking import mask_text
+from app.domain.policy import apply_snapshot, parse_snapshot
 from app.domain.promises import create_promises
 from app.domain.state_machine import Status
 
@@ -57,6 +58,8 @@ DATASET_PREFIXES = {
     IngestKind.CATEGORIES: "grievance_category_master",
     IngestKind.HISTORY: "mock_grievance_history",
 }
+EMPTY_LOCAL_RULES = b"\xef\xbb\xbfcategory_id,taluka,department_id,sla_days,require_review\r\n"
+EMPTY_FIELDS = b"\xef\xbb\xbffield_id,prompt,type,constraint\r\n"
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,7 @@ async def _put_demo_case(
     resolved_at: datetime | None = None,
     closed_at: datetime | None = None,
     assigned_staff_id: str | None = None,
+    policy_version_id: str | None = None,
 ) -> bool:
     """Insert one demo complaint and its promises if it is not already there."""
     existing = await db.get(Complaint, complaint_id)
@@ -293,6 +297,7 @@ async def _put_demo_case(
         resolved_at=resolved_at,
         closed_at=closed_at,
         data_origin=SYNTHETIC_ORIGIN,
+        policy_version_id=policy_version_id,
     )
     db.add(complaint)
     await db.flush()
@@ -312,6 +317,7 @@ async def _seed_bursts(
     categories: list[Category],
     places: list[tuple[str, str]],
     moment: datetime,
+    policy_version_id: str,
 ) -> int:
     chosen = _choose_categories(categories, PREFERRED_BURST_CATEGORIES, len(BURST_SIZES))
     created = 0
@@ -336,6 +342,7 @@ async def _seed_bursts(
                 locality=locality,
                 status=Status.SUBMITTED,
                 filed_at=filed_at,
+                policy_version_id=policy_version_id,
             )
             created += 1
     return created
@@ -348,6 +355,7 @@ async def _seed_near_deadline(
     places: list[tuple[str, str]],
     officers: dict[str, str],
     moment: datetime,
+    policy_version_id: str,
 ) -> int:
     assignable = [
         category
@@ -379,6 +387,7 @@ async def _seed_near_deadline(
             status=Status.IN_PROGRESS,
             filed_at=filed_at,
             assigned_staff_id=assigned,
+            policy_version_id=policy_version_id,
         )
         created += 1
     return created
@@ -390,6 +399,7 @@ async def _seed_multilingual(
     categories: list[Category],
     places: list[tuple[str, str]],
     moment: datetime,
+    policy_version_id: str,
 ) -> int:
     chosen = _choose_categories(categories, (), len(MULTILINGUAL_CASES))
     created = 0
@@ -407,9 +417,29 @@ async def _seed_multilingual(
             locality=locality,
             status=Status.SUBMITTED,
             filed_at=moment - timedelta(hours=5 + index * 2),
+            policy_version_id=policy_version_id,
         )
         created += 1
     return created
+
+
+async def _seed_policy_v1(db: AsyncSession, files: dict[IngestKind, Path]) -> str:
+    snapshot = parse_snapshot(
+        {
+            "department_directory.csv": files[IngestKind.DEPARTMENTS].read_bytes(),
+            "grievance_category_master.csv": files[IngestKind.CATEGORIES].read_bytes(),
+            "local_rules.csv": EMPTY_LOCAL_RULES,
+            "fields.csv": EMPTY_FIELDS,
+        },
+        version=1,
+    )
+    result = await apply_snapshot(db, snapshot, activated_by="system:seed")
+    if result.rejected:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR,
+            "Policy V1 could not be activated: " + (result.errors[0].code if result.errors else ""),
+        )
+    return result.policy_version_id
 
 
 async def seed_demo(
@@ -437,15 +467,20 @@ async def seed_demo(
             created_by=None,
         )
 
+    policy_version_id = await _seed_policy_v1(db, files)
     shift = await _rebase_history(db, moment)
     officers = await _seed_demo_officers(db, cipher, settings)
     categories = list(await db.scalars(select(Category).order_by(Category.category_id)))
     if not categories:
         raise AppError(ErrorCode.VALIDATION_ERROR, "No categories were loaded from the CSV.")
     places = await _places(db)
-    bursts = await _seed_bursts(db, cipher, categories, places, moment)
-    near = await _seed_near_deadline(db, cipher, categories, places, officers, moment)
-    multilingual = await _seed_multilingual(db, cipher, categories, places, moment)
+    bursts = await _seed_bursts(db, cipher, categories, places, moment, policy_version_id)
+    near = await _seed_near_deadline(
+        db, cipher, categories, places, officers, moment, policy_version_id
+    )
+    multilingual = await _seed_multilingual(
+        db, cipher, categories, places, moment, policy_version_id
+    )
     await db.flush()
 
     return SeedReport(
@@ -477,7 +512,8 @@ async def reset_demo(
         text(
             "TRUNCATE TABLE complaints, complaint_events, promises, historical_details,"
             " review_items, feedback, work_orders, notifications, outbox,"
-            " intake_sessions, ingest_jobs, idempotency_keys CASCADE"
+            " intake_sessions, ingest_jobs, idempotency_keys,"
+            " policy_versions, information_requests, field_answers CASCADE"
         )
     )
     await db.execute(delete(StaffUser).where(StaffUser.synthetic_demo.is_(True)))

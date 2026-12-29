@@ -29,6 +29,13 @@ def test_only_expected_tables_are_registered() -> None:
         "demo_clock",
         "automation_triggers",
         "security_flags",
+        "policy_versions",
+        "policy_departments",
+        "policy_categories",
+        "policy_local_rules",
+        "policy_fields",
+        "information_requests",
+        "field_answers",
     }
 
 

@@ -112,6 +112,9 @@ class Complaint(Base):
     closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     reopened_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     data_origin: Mapped[str] = mapped_column(Text, server_default=text("'live'"))
+    policy_version_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("policy_versions.policy_version_id"), index=True
+    )
 
 
 class ComplaintEvent(Base):
@@ -148,7 +151,10 @@ class Promise(Base):
     __tablename__ = "promises"
     __table_args__ = (
         CheckConstraint("kind IN ('assignment','first_update','resolution')"),
-        CheckConstraint("status IN ('pending','kept','broken')"),
+        CheckConstraint(
+            "status IN ('pending','kept','broken','superseded')",
+            name="ck_promises_status",
+        ),
         UniqueConstraint("complaint_id", "seq"),
         UniqueConstraint("complaint_id", "prev_hash"),
         Index("ix_promises_due", "status", "due_at"),
@@ -165,6 +171,7 @@ class Promise(Base):
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP)  # set by code
     prev_hash: Mapped[str] = mapped_column(Text)
     hash: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
 
 
 class ReviewItem(Base):
@@ -213,6 +220,11 @@ class Feedback(Base):
 
 class WorkOrder(Base):
     __tablename__ = "work_orders"
+    __table_args__ = (
+        UniqueConstraint(
+            "complaint_id", "policy_version_id", name="uq_work_orders_complaint_policy"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     complaint_id: Mapped[str] = mapped_column(
@@ -226,6 +238,9 @@ class WorkOrder(Base):
     )
     status: Mapped[str] = mapped_column(Text, server_default="open")
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+    policy_version_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("policy_versions.policy_version_id"), index=True
+    )
 
 
 class HistoricalDetail(Base):
