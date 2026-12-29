@@ -30,6 +30,9 @@ class Outbox(Base):
     attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     available_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+    # Held by a worker while it owns the row. Sweeper and tasks clear it when done.
+    lease_until: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
 
 
 class Notification(Base):

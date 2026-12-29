@@ -6,6 +6,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.13,<2",
     "asyncpg>=0.30,<1",
+    "celery[redis]>=5.4,<6",
     "cryptography>=51.0.1",
     "fastapi>=0.115,<1",
     "gunicorn>=23",
@@ -49,6 +50,15 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["app", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["celery", "celery.*", "kombu", "kombu.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Kombu's Queue is untyped and only implicitly re-exported from the package root.
+module = ["app.workers.celery_config"]
+disable_error_code = ["attr-defined", "no-untyped-call"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

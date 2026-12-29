@@ -59,6 +59,52 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  worker:
+    image: civic-api
+    pull_policy: never  # built by the migrate service
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker",
+              "-Q", "critical,default,notifications", "-c", "4", "--loglevel=INFO"]
+    env_file: .env
+    environment: *container_urls
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  worker-low:
+    image: civic-api
+    pull_policy: never
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker",
+              "-Q", "indexing,low", "-c", "1", "--loglevel=INFO"]
+    env_file: .env
+    environment: *container_urls
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  beat:
+    image: civic-api
+    pull_policy: never
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel=INFO"]
+    env_file: .env
+    environment: *container_urls
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
   mailpit:
     image: axllent/mailpit:v1.21
     ports:

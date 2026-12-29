@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 3 (Complaint core)
-Current module: M6 (Workers)
+Current module: Phase 3 complete (M1-M7); next module not started
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -30,13 +30,42 @@ Rule: one module per chat. At its end, update this file for the next one.
   `complaint_text` (also 0 in resolution text and feedback). Verified: 23 ingest/demo tests
   and full suite 869 passed, 57 skipped (those need DATABASE_URL); ruff check/format and
   mypy pass.
+- Phase 3 M6 (Workers): Celery app and beat schedule, outbox sweeper with leases and
+  dead rows, outbox topic handlers and localized templates, promise watchtower, retention
+  purge, Redis beat lock, `worker`/`worker-low`/`beat` compose services, migration 0008
+  (`outbox.lease_until`, `outbox.lease_owner`). Verified: 35 worker unit tests + 35
+  DB-backed worker task tests pass; full suite 939 passed, 57 skipped; ruff check/format
+  and mypy pass.
 - Phase 3 M7: seed and demo layer built alongside M6 (see below).
 
-## Current module: M6 (Workers)
-Scope:
-- celery_app, outbox sweeper, promise watchtower, notifications.
-- Purge expired idempotency rows (24 hours) and abandoned intake drafts (7 days).
-- Render and send the queued submit notification.
+## Module M6: Workers (spec 14.4, 14.6, 15.2, 20.3) - done
+- `app/workers/`: `celery_app` (JSON only, acks late, reject on worker lost, prefetch 1,
+  soft/hard limits 120/180s, visibility timeout 3600s, queues `critical`, `default`,
+  `indexing`, `notifications`, `low`), `celery_config` loaded lazily, `outbox` sweeper,
+  `tasks` (`workers.sweep_outbox` every 10s, `workers.check_promises` every 300s,
+  `workers.purge_retention` nightly 02:00 on `low`, `workers.deliver_outbox` per row),
+  `beat_lock` (single beat via Redis `SET NX PX`, background compare-and-extend renewal,
+  compare-and-delete release, stops scheduling if the lock is lost).
+- Outbox sweep claims due `queued`/`failed` rows with `FOR UPDATE SKIP LOCKED` and a
+  60s lease, publishes to the queue for the topic, and the delivery task marks the row
+  `sent`. Publish or handler failures clear the lease, increment attempts, and back off
+  exponentially with jitter (10s base, 1h cap); the 5th failure marks the row `dead` and
+  alerts admins in the same transaction. Unknown or unhandled topics (currently
+  `webhook.department`) go `dead` at once, keep the row, alert admins without writing a
+  new outbox row, and are never marked `sent`.
+- Notifications: fixed templates in `en`/`mr`/`hi` for citizens, discreet messages carry
+  only the complaint number and a sign-in prompt; staff/admin messages are English IDs
+  only. Deterministic ids (`stable_ulid`) make reruns no-ops. `NoopSender` records
+  `sent` with `noop:<notification_id>`.
+- Watchtower: every overdue `pending` promise becomes `broken` regardless of case status;
+  on open cases it escalates via the guard table from `assigned`/`in_progress`/`reopened`,
+  otherwise appends a system `escalated` audit event and queues `admin_alert.promise_broken`
+  (no guard-table changes added); always queues `notification.promise_broken`. Closed and
+  rejected cases settle silently. Reruns repeat nothing.
+- Retention: idempotency keys older than 24h; open intake drafts older than 7 days from
+  `created_at`.
+- Not built in M6: `GET /v1/admin/promises` (no admin promise listing endpoint exists).
+  `webhook.department` rows will go dead and alert admins until an n8n consumer exists.
 
 ## Module M7: Seed and demo (spec 14.7, 18.5) - done
 Scope:
@@ -56,7 +85,8 @@ Scope:
 ## Key files (Phase 3)
 - app/domain/: state_machine, sensitivity, audit (append_event), promises (create_promises,
   settle_promise), routing (route, assign, change_status, pick_officer), masking (mask_text),
-  intake, submit, ingest, demo
+  intake, submit, ingest, demo, notifications, watchtower, retention
+- app/workers/: celery_app, celery_config, tasks, outbox, beat_lock
 - app/db/models/: complaint.py, outbox.py, reference.py, identity.py
 - app/api/: intake.py, reference.py, idempotency.py, staff_complaints.py (get_db),
   complaints.py (citizen list/read/confirm/messages), admin_staff.py (set_triage),
@@ -117,6 +147,23 @@ Scope:
   `csv_ingested` audit event per upload. Uploads require `Idempotency-Key`; the claim
   fingerprint is kind + cleaned filename + SHA-256 of the CSV bytes (no CSV stored), a
   replay returns the original 202 body, a mismatch is 409, and responses stay `no-store`.
+- M6: outbox rows are at-least-once with a 60s lease (`lease_until`, `lease_owner`) so a
+  live claim is never published twice; deliveries deduplicate on deterministic ids.
+  Topics handled: `notification.complaint_submitted`, `notification.promise_broken`,
+  `department.reassigned`, `admin_alert.*` (including `outbox_dead`). `admin_alert.*`
+  writes a system-chain audit event and emails every active admin; `webhook.department`
+  has no consumer and goes dead + alerts. Admin alert helpers never write a new outbox
+  row, so dead rows cannot loop. `Outbox.payload` holds ids only and logs carry no message
+  bodies or recipients.
+- M6: the watchtower processes only `pending` promises with `due_at <= now` and uses
+  deterministic outbox ids (`stable_ulid`), so a second run is a no-op; closed/rejected
+  cases still get overdue promises marked `broken` (a closed case never makes a missed
+  promise kept). Escalation is allowed only where the guard table has a system move to
+  `escalated`; other open statuses get an `escalated` audit event with
+  `status_changed: false` plus an admin alert. No new guard-table moves were added.
+- M6: Celery config is loaded lazily from `app.workers.celery_config`; tasks build and
+  dispose their own engine inside one `asyncio.run` and autoretries are 5 with jittered
+  exponential backoff (max 600s). Beat is single-instance via Redis TTL lock with renewal.
 - M7: demo officers are `StaffUser.synthetic_demo = true` with names equal to
   `default_assignee` and department links; demo complaints use `data_origin =
   'synthetic_demo'`, encrypted original text and masked copies, including the two
@@ -135,10 +182,11 @@ Scope:
   Synthetic data only until then.
 
 ## Deferred
+- `GET /v1/admin/promises` (admin promise listing) was not built.
+- n8n `webhook.department` consumer; until then those outbox rows go dead and alert admins.
 - Clusters, embeddings, attachments/uploads.
 - Keep the Section 14.5 "evidence required" rule off until uploads are built.
 - Graph resume after review decisions (Phase 4).
-- Watchtower must escalate and notify for every broken promise.
 - Phase 6: category text index with en/mr/hi aliases (spec 11.1).
 - Phase 6: row-level hash/version pipeline (spec 11.3).
 - 18.5 submission artifacts: Mock API README with example requests, live Langfuse trace
