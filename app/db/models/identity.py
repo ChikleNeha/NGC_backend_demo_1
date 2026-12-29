@@ -50,6 +50,7 @@ class StaffUser(Base):
     active: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     is_triage: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    synthetic_demo: Mapped[bool] = mapped_column(Boolean, server_default=false())
 
 
 class StaffDepartment(Base):

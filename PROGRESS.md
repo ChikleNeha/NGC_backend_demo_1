@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 3 (Complaint core)
-Current module: M5 (Ingest)
+Current module: M6 (Workers)
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -19,25 +19,50 @@ Rule: one module per chat. At its end, update this file for the next one.
   dispute paths (resolved_pending_confirmation and closed within 14 days) reopening and
   escalating. Verified: full suite 846 passed, 57 skipped (those need DATABASE_URL);
   ruff and mypy pass.
+- Phase 3 M5: CSV ingest domain and admin API. Organiser departments/categories/history
+  load with the guide's column mappings, per-row errors and idempotent upserts; history
+  text is encrypted or masked and flagged synthetic_demo; ingest jobs and audit events are
+  recorded. Follow-up: `Idempotency-Key` required on upload, same key + same upload replays
+  the 202 body, different upload conflicts with 409, missing key is 422; tests now cover
+  imported public IDs on staff routes, no history text in logs/responses, ingest then
+  localities reference, and zero outbox/notification writes. Uploading the same three
+  organiser CSVs twice added 0 rows. The history CSV has 0 rows with Devanagari in
+  `complaint_text` (also 0 in resolution text and feedback). Verified: 23 ingest/demo tests
+  and full suite 869 passed, 57 skipped (those need DATABASE_URL); ruff check/format and
+  mypy pass.
+- Phase 3 M7: seed and demo layer built alongside M6 (see below).
 
-## Current module: M5 (Ingest)
-Files:
-- `app/domain/ingest.py`: CSV validation and load for categories, departments, history
-- `app/api/admin_ingest.py`: `POST /v1/admin/ingest/{kind}` (admin, step up, 202 job)
+## Current module: M6 (Workers)
+Scope:
+- celery_app, outbox sweeper, promise watchtower, notifications.
+- Purge expired idempotency rows (24 hours) and abandoned intake drafts (7 days).
+- Render and send the queued submit notification.
 
-## Phase 3 modules left
-- M6 Workers: celery_app, outbox sweeper, promise watchtower, notifications.
-  Purge expired idempotency rows (24 hours) and abandoned intake drafts (7 days).
-  Render and send the queued submit notification.
+## Module M7: Seed and demo (spec 14.7, 18.5) - done
+Scope:
+- `uv run python -m app.cli seed [--datasets DIR]` validates and loads the organiser CSVs
+  through the CSV ingest, then adds a demo layer marked synthetic_demo: history dates
+  rebased so the newest record is now, one active demo duty officer per distinct
+  `default_assignee` value (19 on the organiser categories; migration 0007 adds
+  `staff_users.synthetic_demo`), 3 scripted incident bursts (4+4+3 complaints), 3
+  open in-progress cases due within 6/12/18 hours, and 2 synthetic multilingual examples
+  (`hi` and `mr`). `reset` clears demo/operational data and reseeds; both commands refuse
+  in production with 403 FORBIDDEN. Re-running seed is idempotent.
+- Local verification: 20 departments, 30 categories, 800 history rows, 19 demo officers,
+  816 synthetic complaints (11 burst, 3 near-deadline, 2 multilingual), 0 live complaints.
+- Not built from 18.5 submission artifacts: Mock API README and example requests, live
+  Langfuse trace link, 2-5 minute demo video. Demo scenarios still need a scripted walkthrough.
 
 ## Key files (Phase 3)
 - app/domain/: state_machine, sensitivity, audit (append_event), promises (create_promises,
   settle_promise), routing (route, assign, change_status, pick_officer), masking (mask_text),
-  intake, submit
+  intake, submit, ingest, demo
 - app/db/models/: complaint.py, outbox.py, reference.py, identity.py
 - app/api/: intake.py, reference.py, idempotency.py, staff_complaints.py (get_db),
-  complaints.py (citizen list/read/confirm/messages), admin_staff.py (set_triage)
+  complaints.py (citizen list/read/confirm/messages), admin_staff.py (set_triage),
+  admin_ingest.py (CSV ingest)
 - Command: uv run python -m app.cli set-triage --email <email> [--off]
+- Commands: uv run python -m app.cli seed [--datasets DIR] and `reset [--datasets DIR]`
 
 ## Decisions
 - system may move submitted to triaged or flagged_for_review, triaged to assigned or
@@ -76,6 +101,27 @@ Files:
   complaint_id NULL system chain. Helpers live in app/api/complaints.py; no new tables.
 - Unclassified items: active triage officers only, with step up. Masked text for unsealed only.
   Sealed: ID, date, language, flags and status.
+- M5: `POST /v1/admin/ingest/{kind}` is admin + step up, one multipart `file` part (parsed
+  with the stdlib email parser; no new dependency), `.csv` name and part type allowlist,
+  10 MB cap, 202 `{"job_id", "status": "uploaded"}`. File/header problems are 422 and
+  create no job; row problems are counted in `errors_json` as `{row, error}` (line number,
+  no row text) while valid rows load. Rows upsert by id in per-row savepoints, so unchanged
+  re-uploads are no-ops. Booleans accept true/false/1/0/yes/no; extra columns are ignored;
+  departments keep their existing `active` flag; sensitive categories cannot allow auto
+  resolution. History maps organiser statuses to submitted/in_progress/
+  resolved_pending_confirmation/closed, keeps grievance_id as complaint_id and public_id,
+  stores data_origin synthetic_demo, encrypts complaint text, masks resolution text and
+  citizen feedback, and fills historical_details. Rows colliding with live complaints are
+  rejected; closing an existing sensitive open complaint through import is rejected (new
+  sensitive+closed history rows insert directly). One `IngestJob` and one system-chain
+  `csv_ingested` audit event per upload. Uploads require `Idempotency-Key`; the claim
+  fingerprint is kind + cleaned filename + SHA-256 of the CSV bytes (no CSV stored), a
+  replay returns the original 202 body, a mismatch is 409, and responses stay `no-store`.
+- M7: demo officers are `StaffUser.synthetic_demo = true` with names equal to
+  `default_assignee` and department links; demo complaints use `data_origin =
+  'synthetic_demo'`, encrypted original text and masked copies, including the two
+  synthetic Devanagari examples (`hi`, `mr`). No external model calls are made with any
+  complaint text. Demo officers are not used for real department contacts.
 
 ## Open
 - Check required draft fields against spec 8.6. Until confirmed, submit requires
@@ -93,6 +139,10 @@ Files:
 - Keep the Section 14.5 "evidence required" rule off until uploads are built.
 - Graph resume after review decisions (Phase 4).
 - Watchtower must escalate and notify for every broken promise.
+- Phase 6: category text index with en/mr/hi aliases (spec 11.1).
+- Phase 6: row-level hash/version pipeline (spec 11.3).
+- 18.5 submission artifacts: Mock API README with example requests, live Langfuse trace
+  link (synthetic data only), 2-5 minute demo video; scripted demo scenarios.
 
 ## Organiser CSVs
 - grievance_category_master: category_id, category, subcategory, responsible_department_id,

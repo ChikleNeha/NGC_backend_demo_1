@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
+    admin_ingest,
     admin_invitations,
     admin_staff,
     auth,
@@ -97,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_invitations.router)
     app.include_router(staff_complaints.router)
     app.include_router(admin_staff.router)
+    app.include_router(admin_ingest.router)
     app.include_router(intake.router)
     app.include_router(reference.router)
     app.include_router(complaints.router)

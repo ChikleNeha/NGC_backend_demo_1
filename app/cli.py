@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import re
 import sys
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -15,7 +16,10 @@ from app.auth.crypto import FieldCipher, email_hash
 from app.config import Settings, get_settings
 from app.db.models import StaffUser
 from app.db.session import create_db_engine, create_session_factory
+from app.domain.demo import SeedReport, reset_demo, seed_demo
 from app.observability.logging import configure_logging
+
+DEFAULT_DATASETS = Path(__file__).resolve().parents[1] / "doc" / "datasets"
 
 
 async def create_first_admin(
@@ -65,6 +69,19 @@ async def set_triage_officer(
     return staff_id
 
 
+def _report_line(report: SeedReport) -> str:
+    return (
+        "Seed complete: "
+        f"departments {report.departments_ok} ok / {report.departments_rejected} rejected; "
+        f"categories {report.categories_ok} ok / {report.categories_rejected} rejected; "
+        f"history {report.history_ok} ok / {report.history_rejected} rejected; "
+        f"demo officers {report.demo_officers}; "
+        f"burst cases {report.burst_complaints}; "
+        f"near-deadline {report.near_deadline_cases}; "
+        f"multilingual {report.multilingual_cases}."
+    )
+
+
 async def _run(args: argparse.Namespace) -> str:
     settings = get_settings()
     configure_logging()
@@ -74,6 +91,25 @@ async def _run(args: argparse.Namespace) -> str:
         if args.command == "set-triage":
             staff_id = await set_triage_officer(factory, settings, args.email, not args.off)
             return f"Triage {'off' if args.off else 'on'}: {staff_id}"
+        if args.command in ("seed", "reset"):
+            cipher = FieldCipher.from_settings(settings)
+            datasets = Path(args.datasets) if args.datasets else DEFAULT_DATASETS
+            async with factory.begin() as db:
+                if args.command == "seed":
+                    report = await seed_demo(
+                        db,
+                        datasets_dir=datasets,
+                        cipher=cipher,
+                        settings=settings,
+                    )
+                else:
+                    report = await reset_demo(
+                        db,
+                        datasets_dir=datasets,
+                        cipher=cipher,
+                        settings=settings,
+                    )
+            return _report_line(report)
         cipher = FieldCipher.from_settings(settings)
         staff_id = await create_first_admin(factory, cipher, settings, args.email)
         return f"Admin created: {staff_id}"
@@ -89,6 +125,10 @@ def main() -> None:
     triage = commands.add_parser("set-triage")
     triage.add_argument("--email", required=True)
     triage.add_argument("--off", action="store_true")
+    seed = commands.add_parser("seed")
+    seed.add_argument("--datasets", default=str(DEFAULT_DATASETS))
+    reset = commands.add_parser("reset")
+    reset.add_argument("--datasets", default=str(DEFAULT_DATASETS))
     args = parser.parse_args()
 
     try:
