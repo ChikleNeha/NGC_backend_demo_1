@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 4 (Intelligence) - in progress
-Current module: Phase 4 M2 (fallback, breaker, budgets, degraded mode, Langfuse) - complete; next M3
+Current module: Ext0 shared business clock and trigger-once keys - complete; next E2
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -37,6 +37,16 @@ Rule: one module per chat. At its end, update this file for the next one.
   DB-backed worker task tests pass; full suite 939 passed, 57 skipped; ruff check/format
   and mypy pass.
 - Phase 3 M7: seed and demo layer built alongside M6 (see below).
+- Ext0 (Extensions): shared business clock and trigger-once keys. Migration 0011 adds
+  `demo_clock` and `automation_triggers` (addendum A2); `app/domain/clock.py` exposes
+  `real_now`, `business_now`, `advance`, `reset` and `current_offset` over the single
+  DB row (API and worker agree); `app/domain/triggers.py` adds `claim_trigger` with
+  `ON CONFLICT DO NOTHING` in the caller's transaction (no commit inside); admin router
+  `/v1/admin/demo/clock` GET (admin) and POST `/advance` / `/reset` (admin + step up,
+  403 FORBIDDEN in production) writes `demo_clock_changed` audit events. Sessions, OTP,
+  idempotency, retention and audit real-time fields stay on real time. Verified:
+  `tests/test_ext0_clock.py` 12 passed; migration upgrade/downgrade/check tests pass;
+  full suite 1095 passed, 59 skipped, 7 live deselected; ruff check/format and mypy pass.
 - Phase 4 M2: shared-deadline fallback, Redis TTL circuit breaker/degraded/budgets,
   actor-attributed per-attempt `llm_usage`, OpenRouter ZDR/free guard, optional Langfuse.
   Measured live deviation from spec 7.2 recorded below. Verified: full suite 1083 passed,
@@ -292,6 +302,13 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
 - Command: uv run python -m app.cli set-triage --email <email> [--off]
 - Commands: uv run python -m app.cli seed [--datasets DIR] and `reset [--datasets DIR]`
 
+## Key files (Ext0)
+- migrations/versions/0011_shared_clock_triggers.py
+- app/db/models/shared.py (DemoClock, AutomationTrigger)
+- app/domain/clock.py, app/domain/triggers.py
+- app/api/admin_demo.py (router mounted in app/main.py)
+- tests/test_ext0_clock.py; updated tests/test_models.py expected table set
+
 ## Decisions
 - system may move submitted to triaged or flagged_for_review, triaged to assigned or
   flagged_for_review, and reopened to escalated. Admins act as officers.
@@ -367,6 +384,15 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   'synthetic_demo'`, encrypted original text and masked copies, including the two
   synthetic Devanagari examples (`hi`, `mr`). No external model calls are made with any
   complaint text. Demo officers are not used for real department contacts.
+- Ext0: no new settings flag was needed; production refusal uses existing `ENV`.
+  Demo clock GET uses `READ_AUDIT` (admin), advance/reset use `CHANGE_AUTONOMY`
+  (admin + step up), so the Phase 2 permission matrix is unchanged. All three clock
+  endpoints return 403 FORBIDDEN in production. `advance` validates per call (integers,
+  non-negative, positive total, <= 365 days) and upserts row id=1; accumulated offset
+  can exceed 365 days across multiple calls. Audit detail is codes/numbers only
+  (`op`, `days`, `hours`, `offset_seconds`). Addendum status left at "proposed"; owner
+  must confirm "approved for build" and whether the 365-day cap should apply to the
+  accumulated offset or whether production GET should be hidden instead of 403.
 - Phase 4 M2: one shared monotonic deadline covers all fallback attempts; two candidates
   split 50/50 (intent/guard_classifier 6 s -> NIM 3 s, OpenRouter 3 s, measured deviation
   from spec 7.2). One `llm_usage` row per attempt, cost 0, actor id/role required.
