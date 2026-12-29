@@ -12,3 +12,8 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+
+doc 
+doc\datasets
+
+m3_context.txt

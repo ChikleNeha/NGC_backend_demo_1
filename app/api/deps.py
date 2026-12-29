@@ -82,6 +82,16 @@ async def current_principal(request: Request, response: Response, auth: Auth) ->
 CurrentPrincipal = Annotated[Principal, Depends(current_principal)]
 
 
+async def optional_principal(request: Request, response: Response, auth: Auth) -> Principal | None:
+    """Resolve credentials when present; no credentials means a public caller."""
+    if not request.headers.get("Authorization") and not request.cookies.get(SESSION_COOKIE):
+        return None
+    return await current_principal(request, response, auth)
+
+
+OptionalPrincipal = Annotated[Principal | None, Depends(optional_principal)]
+
+
 def require(permission: Permission) -> Callable[[Principal], Awaitable[Principal]]:
     async def dependency(principal: CurrentPrincipal) -> Principal:
         check(principal, permission)

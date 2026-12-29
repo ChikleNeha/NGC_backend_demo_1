@@ -1,0 +1,152 @@
+"""Intake sessions: start, edit the draft and submit (spec 9.2, 12.2, 8.6). No LLM."""
+
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, StrictBool
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import Auth, CurrentPrincipal, OptionalPrincipal
+from app.api.idempotency import claim
+from app.api.staff_complaints import get_db
+from app.auth.crypto import FieldCipher
+from app.auth.permissions import Permission, check
+from app.auth.rate_limit import Rule
+from app.domain.intake import (
+    DraftFields,
+    DraftView,
+    draft_view,
+    open_session,
+    start_session,
+    update_draft,
+)
+from app.domain.submit import SubmitIn, SubmitOut, submit_complaint
+
+router = APIRouter(prefix="/v1/intake", tags=["intake"])
+INTAKE_HEADER = "X-Intake-Token"
+SUBMIT_RULE = Rule("complaint_submit", 5, 60 * 60)
+
+Db = Annotated[AsyncSession, Depends(get_db)]
+Language = Literal["en", "mr", "hi"]
+
+
+class StartIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    language: Language = "en"
+    filed_for_other: StrictBool = False
+
+
+class DraftOut(BaseModel):
+    draft: dict[str, Any]
+    missing_required: list[str]
+    next_question_key: str | None
+
+
+class StartOut(DraftOut):
+    session_id: str
+    intake_token: str | None = None
+
+
+def _draft_out(view: DraftView) -> DraftOut:
+    return DraftOut(
+        draft=view.draft,
+        missing_required=view.missing_required,
+        next_question_key=view.next_question_key,
+    )
+
+
+def _cipher(auth: Auth) -> FieldCipher:
+    return FieldCipher.from_settings(auth.settings)
+
+
+def _token(request: Request) -> str | None:
+    return request.headers.get(INTAKE_HEADER) or None
+
+
+@router.post("/sessions", status_code=201, response_model=StartOut)
+async def start_intake(
+    body: StartIn,
+    request: Request,
+    principal: OptionalPrincipal,
+    db: Db,
+    auth: Auth,
+) -> Response:
+    if principal is not None:
+        check(principal, Permission.FILE_COMPLAINT)
+
+    entry = await claim(db, request, auth.settings, principal, "intake.start", body)
+    if entry.replay is not None:
+        return entry.replay
+
+    intake, token = await start_session(
+        db,
+        language=body.language,
+        filed_for_other=body.filed_for_other,
+        citizen_id=principal.subject_id if principal else None,
+    )
+    view = draft_view(intake, _cipher(auth))
+    out = StartOut(
+        session_id=intake.session_id,
+        intake_token=token,
+        draft=view.draft,
+        missing_required=view.missing_required,
+        next_question_key=view.next_question_key,
+    )
+    return await entry.finish(201, out)
+
+
+@router.patch("/sessions/{session_id}", response_model=DraftOut)
+async def edit_intake(
+    session_id: str,
+    body: DraftFields,
+    request: Request,
+    principal: OptionalPrincipal,
+    db: Db,
+    auth: Auth,
+) -> DraftOut:
+    if principal is not None:
+        check(principal, Permission.FILE_COMPLAINT)
+
+    intake = await open_session(
+        db,
+        session_id,
+        citizen_id=principal.subject_id if principal else None,
+        token=_token(request),
+    )
+    cipher = _cipher(auth)
+    await update_draft(db, intake, body, cipher)
+    await db.commit()
+    return _draft_out(draft_view(intake, cipher))
+
+
+@router.post("/sessions/{session_id}/submit", response_model=SubmitOut)
+async def submit_intake(
+    session_id: str,
+    body: SubmitIn,
+    request: Request,
+    principal: CurrentPrincipal,
+    db: Db,
+    auth: Auth,
+) -> Response:
+    check(principal, Permission.FILE_COMPLAINT)
+
+    entry = await claim(db, request, auth.settings, principal, "intake.submit", body)
+    if entry.replay is not None:
+        return entry.replay
+
+    # One transaction from claim to finish: a refusal rolls the key back.
+    decision = await auth.limiter.hit([(SUBMIT_RULE, principal.subject_id)])
+    decision.raise_if_blocked()
+
+    out = await submit_complaint(
+        db,
+        session_id,
+        body,
+        citizen_id=principal.subject_id,
+        token=_token(request),
+        cipher=_cipher(auth),
+    )
+    response: JSONResponse = await entry.finish(200, out)
+    response.headers.update(decision.headers())
+    return response

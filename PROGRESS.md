@@ -1,95 +1,117 @@
 # Constellation Civic: progress
 
 Current phase: 3 (Complaint core)
-Current module: not started
+Current module: M5 (Ingest)
+Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
 - Phase 1: config, database, Redis, errors, logging, health checks, CI
-- Phase 2: sign in, sessions, permissions, invitations, first admin command,
-  last admin guard
+- Phase 2: sign in, sessions, permissions, invitations, first admin command, last admin guard
+- Phase 3 M1: state machine, models, migration 0005, sensitivity, audit chain, promises, routing
+- Phase 3 M2: review queue and decision, triage officers (migration 0006, admin API, CLI)
+- Phase 3 M3: intake start/edit/submit APIs, public reference APIs, anonymous token binding,
+  idempotency, 5 per hour submit limit, 24 hour draft expiry. Verified: 37 targeted tests pass;
+  ruff check and mypy pass.
+- Phase 3 M4: citizen list/read/confirm/messages APIs, staff transition API, `audit()` writes
+  the system `complaint_events` chain. 18 new tests (13 citizen API, 5 staff transition) cover
+  non-owner 404 on read/confirm/messages, unknown public_id 404, cross-citizen idempotency-key
+  replay refused, a disputed sensitive complaint ending escalated (never closed), and both
+  dispute paths (resolved_pending_confirmation and closed within 14 days) reopening and
+  escalating. Verified: full suite 846 passed, 57 skipped (those need DATABASE_URL);
+  ruff and mypy pass.
 
-## File structure (added in Phase 2)
-    app/api/auth.py
-    app/api/admin_invitations.py
-    app/api/deps.py
-    app/auth/__init__.py
-    app/auth/admin_guard.py
-    app/auth/crypto.py
-    app/auth/delivery.py
-    app/auth/invitations.py
-    app/auth/otp.py
-    app/auth/permissions.py
-    app/auth/rate_limit.py
-    app/auth/sessions.py
-    app/cli.py
-    app/db/models/identity.py
-    migrations/versions/0002_identity.py
-    migrations/versions/0003_session_transport.py
-    migrations/versions/0004_invitations.py
-    tests/conftest.py
-    tests/test_admin_guard.py
-    tests/test_invitations.py
-    tests/test_invitations_api.py
-    tests/test_auth_{api,crypto,delivery,otp,permissions,rate_limit,sessions}.py
+## Current module: M5 (Ingest)
+Files:
+- `app/domain/ingest.py`: CSV validation and load for categories, departments, history
+- `app/api/admin_ingest.py`: `POST /v1/admin/ingest/{kind}` (admin, step up, 202 job)
 
-## Key names
-- app.auth.crypto.FieldCipher, keyed_hash(), email_hash(), new_ulid()
-- app.auth.otp.OtpService; app.auth.sessions.SessionService, Principal
-- app.auth.rate_limit.RateLimiter, Rule
-- app.auth.permissions.Permission, check(), department_scope()
-- app.auth.admin_guard.lock_admin_changes(), count_active_admins(), add_staff(), audit()
-- app.auth.invitations.InvitationService
-- app.api.deps.CurrentPrincipal, require()
-- Tables: citizens, staff_users, staff_departments, staff_invitations,
-  otp_challenges, sessions
-- Endpoints under /v1/auth: citizen and staff otp/request and otp/verify,
-  staff/accept_invitation, step_up, logout, me, sessions (GET, DELETE)
-- Endpoints: POST and GET /v1/admin/staff/invitations
-- Command: uv run python -m app.cli create-first-admin --email <address>
+## Phase 3 modules left
+- M6 Workers: celery_app, outbox sweeper, promise watchtower, notifications.
+  Purge expired idempotency rows (24 hours) and abandoned intake drafts (7 days).
+  Render and send the queued submit notification.
 
-## Decisions made while building
-- Token in the body only with X-Session-Transport: bearer, no Origin and no session
-  cookie; such a session sets no cookie. Otherwise cookies.
-- A session stores its transport. Rotation keeps it, and the other transport gets 401.
-- Step up: staff only, one path (empty body sends, challenge_id and code confirm),
-  CSRF for cookie sessions, OTP rate limits, step_up purpose bound to the staff member,
-  token rotated on success.
-- DELETE /v1/auth/sessions revokes all other sessions.
-- Codes and invites are sent after the response, without a queue. The test code is 000000.
-- Staff email is encrypted and looked up by HMAC. The first field key encrypts.
-- Device id comes in X-Device-Id; remember is in the citizen verify body.
-- SMS adapter is noop and rejected in production. Sender is no-reply@ first staff domain.
-- Session cache lasts 30 s; revocation writes a marker over it.
-- A sole active admin may invite a second admin (step up and audit, no approval);
-  only one admin invitation may be pending. With two or more, admin invites are rejected.
-- One department per invitation: required for officers, optional for admins.
-- Every path that changes the admin count or admin invitations takes
-  pg_advisory_xact_lock before any row lock and counts afterwards (CLI and the
-  Phase 7 staff update included). The last admin trigger takes it too.
-- PATCH and GET /v1/admin/staff move to Phase 7.
-- Audit events go through one function (logs now; Phase 3 writes complaint_events).
-- Invite tokens are single use, hashed, valid 24 hours, never logged. Re-inviting
-  replaces the pending invite in one locked, audited transaction.
-- Invite emails are sent from process memory. If queued later, encrypt the body and
-  erase it after sending or on expiry.
-- accept_invitation creates no session. Limit: 10 per 10 minutes per IP, 429 with
-  Retry-After, fails closed without Redis.
-- X-Forwarded-For is honoured only from FORWARDED_ALLOW_IPS (the trusted proxy).
+## Key files (Phase 3)
+- app/domain/: state_machine, sensitivity, audit (append_event), promises (create_promises,
+  settle_promise), routing (route, assign, change_status, pick_officer), masking (mask_text),
+  intake, submit
+- app/db/models/: complaint.py, outbox.py, reference.py, identity.py
+- app/api/: intake.py, reference.py, idempotency.py, staff_complaints.py (get_db),
+  complaints.py (citizen list/read/confirm/messages), admin_staff.py (set_triage)
+- Command: uv run python -m app.cli set-triage --email <email> [--off]
 
-## Open problems
-- No admin approval endpoint in spec 12.2, so dual control for new admins is not built.
-- Spec 5.4: the email to all admins on a role change is not built.
-- Optional STAFF_APP_URL to email a link (token in the URL fragment).
-- Earlier Phase 1 items: gitleaks hook, PgBouncer test, name and address masking,
-  Celery trace_id, deployment (O3), staff domains (O5).
-- No SMS provider (O4), so production cannot start.
-- Idempotency-Key and the internal service token are not built.
-- Security headers and the 64 KB body limit (5.11) are not built.
-- Non-auth routes need the fail-open in-process limiter; current_principal fails closed.
-- Row level security is not set up (no complaint tables yet).
-- Behind a proxy, set FORWARDED_ALLOW_IPS or per IP limits see one address.
+## Decisions
+- system may move submitted to triaged or flagged_for_review, triaged to assigned or
+  flagged_for_review, and reopened to escalated. Admins act as officers.
+- Intake draft expires 24 hours after start (spec 8.1); M6 purges abandoned rows after
+  7 days (spec 20.3).
+- Draft PATCH /v1/intake/sessions/{id}; anonymous intake token is returned as `intake_token`
+  once on anonymous start, sent in the `X-Intake-Token` header, and bound at sign in.
+  `/v1/track` is dropped.
+- Idempotency is required on start and submit: keyed on (subject, endpoint, key) plus a
+  request hash; status and body are stored encrypted for 24 hours. A failed request rolls
+  back and frees the key; a replay returns the stored result. No commit between claim() and
+  finish().
+- Submit requires `consent_confirmed: true` when `filed_for_other` is true; otherwise 422.
+- Reference categories return only category_id, category, subcategory. Localities are
+  distinct taluka/locality pairs from imported history only (`data_origin != 'live'`),
+  never live citizen input; an empty list is allowed and does not block filing.
+- Every free text copy of the description is encrypted with key_id and never logged.
+- category_id is optional, must exist in the Category Master, and is only a suggestion.
+  Department, SLA and flags come from the master.
+- Sensitivity only ratchets up: server keeps SEEN_KEY in draft_json; client can't change it.
+  Officers clear only carried flags, with a reason.
+- Submit calls route() once, with screen(). No category means review.
+- Assignment promise at submit (filed_at + 1 day); first_update and resolution at routing,
+  from filed_at. Never duplicated. Chained per complaint.
+- Audit events hold no typed reasons, only a keyed hash. Masked reason is on the review item.
+  API descriptions say: no names or addresses in reasons.
+- No officer: stays flagged_for_review and visible in the queue.
+- Cross-department move: reason, audit, notify new department.
+- M4: confirm fixed closes from resolved_pending_confirmation; fixed false reopens then
+  escalates (system) from resolved_pending_confirmation or a closed complaint within 14 days.
+  Feedback comment is masked. Messages require a note (attachments deferred), mask the note
+  into the audit reason, and move awaiting_info back to in_progress. Staff transition uses
+  the guard table, hashes any reason into the event, settles first_update/resolution promises
+  when reached, and routes target assigned through `assign()`. `audit()` writes the
+  complaint_id NULL system chain. Helpers live in app/api/complaints.py; no new tables.
+- Unclassified items: active triage officers only, with step up. Masked text for unsealed only.
+  Sealed: ID, date, language, flags and status.
 
-## Next
-1. Settle the related items in spec 20.2 (C1 to C7, C11, C14).
-2. Phase 3, complaint core: ingest, intake, submit, state machine, audit,
-   promises, outbox.
+## Open
+- Check required draft fields against spec 8.6. Until confirmed, submit requires
+  description, taluka and locality.
+
+## Blockers
+- Sealed reveal flow not built (can_reveal_sealed, step up, reason, 15 minute grant,
+  sealed_access, audit). Sealed unclassified items can't be decided; admin is alerted.
+  With reveal, alert only if no active triage officer has the permission.
+- Phase 4: handle names and addresses before real complaint text reaches an external model.
+  Synthetic data only until then.
+
+## Deferred
+- Clusters, embeddings, attachments/uploads.
+- Keep the Section 14.5 "evidence required" rule off until uploads are built.
+- Graph resume after review decisions (Phase 4).
+- Watchtower must escalate and notify for every broken promise.
+
+## Organiser CSVs
+- grievance_category_master: category_id, category, subcategory, responsible_department_id,
+  responsible_department, default_assignee, sla_days, sensitive, identity_hiding,
+  default_priority (to priority), auto_resolution_allowed, policy_note (ignore)
+- department_directory: department_id, department_name, service_scope, jurisdiction_type,
+  jurisdiction_mapping, contact_email_demo, contact_channel, mock_webhook_id (to webhook_id),
+  is_real_contact, notes
+- mock_grievance_history: grievance_id, complaint_text, category_id, category, subcategory,
+  department_id, broad_location_taluka, broad_location_locality, submission_date,
+  resolution_date, status, resolution_text, citizen_feedback, priority, sla_days, sensitive,
+  identity_hiding, resolution_actor, ai_auto_closed, data_origin
+- Demo officer names must equal default_assignee.
+
+## Open problems (from earlier phases)
+- No admin approval endpoint (dual control not built); no email to admins on role change.
+- Optional STAFF_APP_URL for invite links.
+- gitleaks hook, PgBouncer test, name/address masking, Celery trace_id, deployment (O3),
+  staff domains (O5), SMS provider (O4).
+- Internal service token, security headers, 64 KB body limit, fail-open read limiter,
+  row level security are not built. Behind a proxy set FORWARDED_ALLOW_IPS.
+- Check Hindi and Marathi promise wording.

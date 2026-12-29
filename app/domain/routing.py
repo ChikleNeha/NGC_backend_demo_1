@@ -1,5 +1,6 @@
 """Department and officer routing (spec 14.7). The caller commits."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from sqlalchemy import func, select
@@ -31,9 +32,21 @@ async def change_status(
     *,
     actor_id: str | None = None,
     policy_rule: str | None = None,
+    reason: str | None = None,
+    detail: Mapping[str, str | int | bool | None] | None = None,
+    actor_type: str | None = None,
 ) -> None:
+    """Validate against the guard table, then update the row and append the event.
+
+    `reason` is only checked against the guard table, never stored: callers pass a
+    keyed hash in `detail` instead. `actor_type` records the real role in the audit log.
+    """
     validate_transition(
-        Status(complaint.status), target, actor, sensitive=bool(complaint.sensitive)
+        Status(complaint.status),
+        target,
+        actor,
+        sensitive=bool(complaint.sensitive),
+        reason=reason,
     )
     previous = complaint.status
     complaint.status = target.value
@@ -41,11 +54,12 @@ async def change_status(
     await append_event(
         db,
         complaint_id=complaint.complaint_id,
-        actor_type=actor.value,
+        actor_type=actor_type or actor.value,
         actor_id=actor_id,
         action="status_changed",
         from_status=previous,
         to_status=target.value,
+        detail=detail,
         policy_rule=policy_rule,
     )
 

@@ -5,22 +5,32 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import Auth, require
 from app.api.errors import AppError, ErrorCode
+from app.api.idempotency import claim
 from app.auth.crypto import keyed_hash
 from app.auth.permissions import STEP_UP_WINDOW, Permission, department_scope
 from app.auth.sessions import Principal
-from app.db.models import Category, Complaint, ReviewItem, StaffUser
+from app.db.models import Category, Complaint, Promise, ReviewItem, StaffUser
 from app.db.session import create_session_factory
 from app.domain.audit import append_event
 from app.domain.masking import mask_text
-from app.domain.routing import assign
+from app.domain.promises import settle_promise
+from app.domain.routing import assign, change_status
 from app.domain.sensitivity import CARRIED_KEY, Flags, clear_earlier_flags
-from app.domain.state_machine import Status, actor_for_role
+from app.domain.state_machine import (
+    ReasonRequired,
+    SensitiveCloseForbidden,
+    Status,
+    TransitionNotAllowed,
+    actor_for_role,
+    validate_transition,
+)
 
 router = APIRouter(prefix="/v1/staff", tags=["staff"])
 
@@ -30,6 +40,7 @@ Reason = Annotated[
     Field(description="Why this was decided. Must not contain names or addresses."),
 ]
 Reviewer = Annotated[Principal, Depends(require(Permission.REVIEW_DECISIONS))]
+Transitioner = Annotated[Principal, Depends(require(Permission.TRANSITION_STATUS))]
 
 
 class Changes(BaseModel):
@@ -78,6 +89,18 @@ class SealedItem(BaseModel):
 class QueueOut(BaseModel):
     items: list[QueueItem | SealedItem]
     next_cursor: str | None
+
+
+class TransitionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    to_status: Status
+    reason: Reason | None = None
+
+
+class TransitionOut(BaseModel):
+    public_id: str
+    status: str
+    status_changed_at: datetime
 
 
 async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
@@ -272,3 +295,108 @@ async def decide_review(
     result = DecisionOut(review_id=item.review_id, status=item.status, graph_resumed=False)
     await db.commit()
     return result
+
+
+async def _settle_pending(db: AsyncSession, complaint_id: str, kind: str) -> None:
+    """Mark a pending promise kept if it is on time, else broken."""
+    promise = await db.scalar(
+        select(Promise).where(
+            Promise.complaint_id == complaint_id,
+            Promise.kind == kind,
+            Promise.status == "pending",
+        )
+    )
+    if promise:
+        await settle_promise(db, promise.promise_id, kept=datetime.now(UTC) <= promise.due_at)
+
+
+@router.post("/complaints/{complaint_id}/transition", response_model=TransitionOut)
+async def transition_complaint(
+    complaint_id: str,
+    body: TransitionIn,
+    request: Request,
+    auth: Auth,
+    principal: Transitioner,
+    db: Db,
+) -> Response:
+    """Change status through the guard table. Officers are limited to their departments."""
+    entry = await claim(db, request, auth.settings, principal, "staff.transition", body)
+    if entry.replay is not None:
+        return entry.replay
+
+    complaint = await db.scalar(
+        select(Complaint)
+        .where(
+            or_(Complaint.complaint_id == complaint_id, Complaint.public_id == complaint_id),
+            in_department(principal),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if complaint is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+
+    target = body.to_status
+    actor = actor_for_role(principal.role)
+    previous = Status(complaint.status)
+    detail: dict[str, str | int | bool | None] | None = None
+    if body.reason:
+        detail = {
+            "reason_hmac": keyed_hash(auth.settings.phone_pepper, "transition_reason", body.reason)
+        }
+
+    try:
+        if target is Status.ASSIGNED:
+            # Assigning picks an officer, writes the work order and settles the promise.
+            category = (
+                await db.get(Category, complaint.category_id) if complaint.category_id else None
+            )
+            if category is None:
+                raise AppError(
+                    ErrorCode.VALIDATION_ERROR, "A category from the Category Master is required."
+                )
+            validate_transition(
+                previous,
+                target,
+                actor,
+                sensitive=bool(complaint.sensitive),
+                reason=body.reason,
+            )
+            await assign(db, complaint, category, actor, actor_id=principal.subject_id)
+        else:
+            await change_status(
+                db,
+                complaint,
+                target,
+                actor,
+                actor_id=principal.subject_id,
+                reason=body.reason,
+                detail=detail,
+                actor_type=principal.role,
+            )
+    except ReasonRequired:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR, "A reason is required for this status change."
+        ) from None
+    except (TransitionNotAllowed, SensitiveCloseForbidden):
+        raise AppError(ErrorCode.CONFLICT, "This status change is not allowed.") from None
+
+    if target is Status.CLOSED:
+        complaint.closed_at = datetime.now(UTC)
+        await _settle_pending(db, complaint.complaint_id, "resolution")
+    elif target is Status.RESOLVED_PENDING_CONFIRMATION:
+        complaint.resolved_at = datetime.now(UTC)
+        await _settle_pending(db, complaint.complaint_id, "resolution")
+    elif target is Status.IN_PROGRESS and previous in (
+        Status.ASSIGNED,
+        Status.REOPENED,
+        Status.ESCALATED,
+    ):
+        await _settle_pending(db, complaint.complaint_id, "first_update")
+
+    out = TransitionOut(
+        public_id=complaint.public_id,
+        status=complaint.status,
+        status_changed_at=complaint.status_changed_at,
+    )
+    return await entry.finish(200, out)

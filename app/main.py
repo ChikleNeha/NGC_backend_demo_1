@@ -6,7 +6,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin_invitations, admin_staff, auth, health, staff_complaints
+from app.api import (
+    admin_invitations,
+    admin_staff,
+    auth,
+    complaints,
+    health,
+    idempotency,
+    intake,
+    reference,
+    staff_complaints,
+)
 from app.api.deps import CSRF_HEADER, DEVICE_HEADER, AuthServices
 from app.api.errors import register_error_handlers
 from app.auth.crypto import FieldCipher
@@ -70,6 +80,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CSRF_HEADER,
             DEVICE_HEADER,
             auth.TRANSPORT_HEADER,
+            idempotency.KEY_HEADER,
+            intake.INTAKE_HEADER,
         ],
         expose_headers=[
             TRACE_HEADER,
@@ -85,4 +97,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_invitations.router)
     app.include_router(staff_complaints.router)
     app.include_router(admin_staff.router)
+    app.include_router(intake.router)
+    app.include_router(reference.router)
+    app.include_router(complaints.router)
     return app
