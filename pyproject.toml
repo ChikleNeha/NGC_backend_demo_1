@@ -10,8 +10,10 @@ dependencies = [
     "cryptography>=51.0.1",
     "fastapi>=0.115,<1",
     "gunicorn>=23",
+    "httpx>=0.27,<1",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.7,<3",
+    "pyyaml>=6.0,<7",
     "redis>=5.2,<8",
     "sqlalchemy[asyncio]>=2.0,<3",
     "structlog>=24.4",
@@ -52,7 +54,7 @@ plugins = ["pydantic.mypy"]
 files = ["app", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["celery", "celery.*", "kombu", "kombu.*"]
+module = ["celery", "celery.*", "kombu", "kombu.*", "yaml"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
@@ -63,6 +65,11 @@ disable_error_code = ["attr-defined", "no-untyped-call"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "--strict-markers --strict-config"
+# Live provider tests are opt-in (uv run pytest -m live_llm). Short tracebacks omit
+# local variables so live-test failures cannot print request headers.
+addopts = "--strict-markers --strict-config --tb=short -m 'not live_llm'"
+markers = [
+    "live_llm: opt-in live provider tests; skipped without a provider key",
+]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

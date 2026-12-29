@@ -25,6 +25,7 @@ def test_only_expected_tables_are_registered() -> None:
         "notifications",
         "idempotency_keys",
         "ingest_jobs",
+        "llm_usage",
     }
 
 

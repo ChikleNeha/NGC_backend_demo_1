@@ -59,6 +59,15 @@ def auth_redis_url() -> Iterator[str]:
 
 
 @pytest.fixture
+def live_llm_settings() -> Settings:
+    """Settings for opt-in live tests. Tests skip themselves when the needed key is unset."""
+    try:
+        return get_settings()
+    except Exception:
+        pytest.skip("no LLM settings configured")
+
+
+@pytest.fixture
 def auth_settings() -> Settings:
     return Settings.model_construct(
         env=Environment.LOCAL,

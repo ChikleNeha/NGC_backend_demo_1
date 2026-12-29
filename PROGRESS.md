@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
-Current phase: 3 (Complaint core)
-Current module: Phase 3 complete (M1-M7); next module not started
+Current phase: 4 (Intelligence) - in progress
+Current module: Phase 4 M1 (LLM gateway, adapters, llm_usage) - complete; next M2
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -37,6 +37,15 @@ Rule: one module per chat. At its end, update this file for the next one.
   DB-backed worker task tests pass; full suite 939 passed, 57 skipped; ruff check/format
   and mypy pass.
 - Phase 3 M7: seed and demo layer built alongside M6 (see below).
+- Phase 3 end-to-end HTTP check (local stack, synthetic data, no LLM): citizen signed in
+  with OTP, filed complaint GRV-933885 (category C001, Potholes, Public Works), officer
+  `DEMO-OFFICER-F965FC870883A1DC` moved it `assigned` -> `in_progress` ->
+  `resolved_pending_confirmation`, citizen confirmed `fixed: true` -> `closed`. Rows:
+  citizen notification `complaint_submitted` (sms, en, discreet, sent) and admin alert
+  `admin_alert.outbox_dead` for `webhook.department` (email, en, sent). Outbox:
+  `notification.complaint_submitted` sent; `webhook.department` dead with admin alert.
+  Worker and beat ran for real; temporary OTP test mode and demo-domain login were
+  restored to `.env` defaults afterward.
 
 ## Module M6: Workers (spec 14.4, 14.6, 15.2, 20.3) - done
 - `app/workers/`: `celery_app` (JSON only, acks late, reject on worker lost, prefetch 1,
@@ -81,6 +90,52 @@ Scope:
   816 synthetic complaints (11 burst, 3 near-deadline, 2 multilingual), 0 live complaints.
 - Not built from 18.5 submission artifacts: Mock API README and example requests, live
   Langfuse trace link, 2-5 minute demo video. Demo scenarios still need a scripted walkthrough.
+
+## Phase 4
+
+### Module M1: LLM gateway, adapters, llm_usage - done
+- `app/llm/`: `gateway` (`complete(route=...)`, `embed(route="embed")`), `types` (normalized
+  request/response, capability flags, normalized errors), `routes` + `llm_routes.yaml`
+  (all 13 spec routes registered with tier/limits/temperature/timeout; no model ids),
+  `prompts` loader (`prompts/<name>/vN.md`), providers `fake`, `nim`, `openrouter`, `ollama`
+  (httpx; OpenAI-compatible chat for NIM/OpenRouter, native chat+embed for Ollama).
+- Model ids resolve only from env settings (`MODEL_*`, `OPENROUTER_MODEL_*`, `OLLAMA_MODEL`);
+  unknown route or missing model is a normalized error. Local with no provider order uses
+  FakeProvider; non-local with no order is unavailable. Embeddings use `MODEL_EMBED`; OpenRouter
+  has no embeddings and there is no cross-model fallback.
+- Structured output is validated in code against the Pydantic schema (JSON fence accepted);
+  invalid input is rejected before any provider call. Every provider call (success or error)
+  writes one `llm_usage` row (migration 0009): route, model, tokens, latency, cost 0, cache miss,
+  outcome, prompt_version, trace_id, complaint_id.
+- FakeProvider is deterministic; `configure_fake`/`reset_fake` script tests. `httpx` and
+  `pyyaml` moved to runtime dependencies.
+- Live tests: `pytest.mark.live_llm` marker, shared `live_llm_settings` fixture skipping without
+  keys; one real completion per tier (fast/standard/deep) for NIM and for OpenRouter free models
+  (`test_nim_live_complete_per_tier`, `test_openrouter_free_live_complete_per_tier`), plus NIM
+  embed. Catalog listing is no longer treated as proof. OpenRouter live tests fail if the
+  configured model id does not end in `:free`, so paid models are never called. Live tests are
+  opt-in: pytest's default addopts exclude `live_llm`, so plain `uv run pytest` never calls a
+  provider; run them with `uv run pytest -m live_llm`. CI also runs `-m "not live_llm"`.
+- Fast-tier calls disable provider reasoning (`reasoning: {"enabled": false}`) for NIM and
+  OpenRouter so responses are content-first and within route timeouts. NIM reports a degraded
+  model on HTTP 400 ("function cannot be invoked") and is normalized to `Unavailable`.
+- Secret redaction: `app/observability/redaction.py` redacts Authorization/API-key headers,
+  bearer tokens and provider key shapes; `LLMError` messages pass through it, log masking calls
+  it, and pytest defaults to `--tb=short` so tracebacks do not print local request headers.
+  Covered by `tests/test_llm_redaction.py` (errors, logs, tracebacks, Settings repr).
+- Model picks: NIM `MODEL_DEEP` equals `MODEL_STANDARD` (the previously configured ultra model
+  returned 404 for the account) and a real deep completion passed. OpenRouter
+  `OPENROUTER_MODEL_DEEP` is a callable free model
+  (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`); the earlier ultra `:free` id was 404.
+- NIM embeddings: keep `MODEL_EMBED` unchanged and retry later. NIM currently reports the model
+  degraded or times out, so live embedding is unverified and its live test skips on
+  `Unavailable`/`Timeout`; tests use FakeProvider and Phase 4 duplicate detection uses the
+  lexical + queue fallback until the provider recovers. Do not switch the embedding model
+  without asking the owner.
+- Verified: 122 passed, 2 skipped targeted (live deselected); `uv run pytest -m live_llm`:
+  6 passed, 1 skipped (NIM embedding timed out/degraded); ruff check/format and mypy pass. DB
+  tests could not run locally: Docker daemon unavailable (204 setup errors from existing
+  testcontainers fixtures).
 
 ## Key files (Phase 3)
 - app/domain/: state_machine, sensitivity, audit (append_event), promises (create_promises,
@@ -171,26 +226,48 @@ Scope:
   complaint text. Demo officers are not used for real department contacts.
 
 ## Open
+- Phase 4 M1 live completions pass for all three tiers on NIM (`MODEL_DEEP` now same as
+  `MODEL_STANDARD`) and OpenRouter free models; NIM embedding is still unverified (provider
+  reports the configured embedding model degraded) and must be retried later without switching
+  models.
+- Sealed reveal flow not built: `can_reveal_sealed`, step up, reason, 15 minute grant,
+  `sealed_access`, audit. Sealed unclassified items cannot be decided; admin is alerted.
+  With reveal, alert only if no active triage officer has the permission.
 - Check required draft fields against spec 8.6. Until confirmed, submit requires
   description, taluka and locality.
+- `GET /v1/admin/promises` (admin promise listing) was not built.
+- No n8n `webhook.department` consumer yet; those outbox rows go dead and alert admins.
+- No real SMS or email notification provider: OTP/invite email uses SMTP (Mailpit
+  locally), citizen SMS is noop, and M6 notifications record `noop:` provider refs.
+- No admin approval endpoint (dual control); no email to admins on role change.
+- Optional `STAFF_APP_URL` for invite links.
+- Missing infrastructure/security pieces: gitleaks hook, PgBouncer test, name/address
+  masking (needed before real complaint text reaches any external model), Celery trace_id,
+  deployment (O3), staff domains (O5), SMS provider (O4), internal service token, security
+  headers, 64 KB body limit, fail-open read limiter, row level security; behind a proxy set
+  `FORWARDED_ALLOW_IPS`.
+- Check Hindi and Marathi promise wording; verify phrasing in all citizen templates.
+- Phase 4: graph resume after review decisions; handle names and addresses before real
+  complaint text reaches an external model (synthetic data only until then).
+- Phase 6: category text index with en/mr/hi aliases (spec 11.1); row-level hash/version
+  pipeline (spec 11.3).
+- Deferred scope: clusters, embeddings, attachments/uploads; keep the Section 14.5
+  "evidence required" rule off until uploads exist; 18.5 submission artifacts (Mock API
+  README with example requests, live Langfuse trace link on synthetic data, 2-5 minute
+  demo video, scripted demo scenarios).
 
 ## Blockers
-- Sealed reveal flow not built (can_reveal_sealed, step up, reason, 15 minute grant,
-  sealed_access, audit). Sealed unclassified items can't be decided; admin is alerted.
-  With reveal, alert only if no active triage officer has the permission.
+- Sealed reveal flow not built (see Open above): sealed unclassified items cannot be
+  decided until it exists.
+- Phase 4 work (graph resume, masking names/addresses for real data) blocks any real-data
+  external-model use; synthetic data only until then.
 - Phase 4: handle names and addresses before real complaint text reaches an external model.
   Synthetic data only until then.
 
 ## Deferred
-- `GET /v1/admin/promises` (admin promise listing) was not built.
-- n8n `webhook.department` consumer; until then those outbox rows go dead and alert admins.
-- Clusters, embeddings, attachments/uploads.
-- Keep the Section 14.5 "evidence required" rule off until uploads are built.
-- Graph resume after review decisions (Phase 4).
-- Phase 6: category text index with en/mr/hi aliases (spec 11.1).
-- Phase 6: row-level hash/version pipeline (spec 11.3).
-- 18.5 submission artifacts: Mock API README with example requests, live Langfuse trace
-  link (synthetic data only), 2-5 minute demo video; scripted demo scenarios.
+- Deferred scope is included in `Open` above (clusters, embeddings, attachments/uploads,
+  Section 14.5 evidence rule, graph resume, Phase 6 text index and row-level hashing,
+  and the 18.5 submission artifacts).
 
 ## Organiser CSVs
 - grievance_category_master: category_id, category, subcategory, responsible_department_id,
@@ -206,10 +283,4 @@ Scope:
 - Demo officer names must equal default_assignee.
 
 ## Open problems (from earlier phases)
-- No admin approval endpoint (dual control not built); no email to admins on role change.
-- Optional STAFF_APP_URL for invite links.
-- gitleaks hook, PgBouncer test, name/address masking, Celery trace_id, deployment (O3),
-  staff domains (O5), SMS provider (O4).
-- Internal service token, security headers, 64 KB body limit, fail-open read limiter,
-  row level security are not built. Behind a proxy set FORWARDED_ALLOW_IPS.
-- Check Hindi and Marathi promise wording.
+- Consolidated into `Open` above; sealed reveal remains the main functional blocker.

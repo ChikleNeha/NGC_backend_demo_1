@@ -17,6 +17,7 @@ from app.db.models.identity import (
     StaffInvitation,
     StaffUser,
 )
+from app.db.models.llm import LLMUsage
 from app.db.models.outbox import IdempotencyKey, IngestJob, Notification, Outbox
 from app.db.models.reference import Category, Department
 
@@ -32,6 +33,7 @@ __all__ = [
     "IdempotencyKey",
     "IngestJob",
     "IntakeSession",
+    "LLMUsage",
     "Notification",
     "OtpChallenge",
     "Outbox",
