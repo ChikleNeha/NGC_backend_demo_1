@@ -16,11 +16,17 @@ def test_usage_row_defaults_cost_to_zero_and_records_identifiers() -> None:
         prompt_version="v2",
         trace_id="trace-9",
         complaint_id=None,
+        actor_id="actor-1",
+        actor_role="citizen",
+        provider="nim",
     )
     assert isinstance(row, LLMUsage)
     assert row.id
     assert row.route == "understand"
     assert row.model == "configured-model"
+    assert row.provider == "nim"
+    assert row.actor_id == "actor-1"
+    assert row.actor_role == "citizen"
     assert row.tokens_in == 120
     assert row.tokens_out == 40
     assert row.tokens_cached == 10

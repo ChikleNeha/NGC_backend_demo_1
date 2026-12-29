@@ -1,9 +1,10 @@
 """Deterministic FakeProvider for tests and load tests (spec 7.1). No network, no model."""
 
 import hashlib
+import inspect
 import math
 import struct
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import ClassVar
 
 from app.llm.types import (
@@ -15,8 +16,8 @@ from app.llm.types import (
     StreamChunk,
 )
 
-FakeGenerate = Callable[[ProviderRequest], ProviderResponse]
-FakeEmbed = Callable[[EmbeddingRequest], EmbeddingResponse]
+FakeGenerate = Callable[[ProviderRequest], ProviderResponse | Awaitable[ProviderResponse]]
+FakeEmbed = Callable[[EmbeddingRequest], EmbeddingResponse | Awaitable[EmbeddingResponse]]
 FAKE_MODEL = "fake"
 DEFAULT_EMBED_DIM = 16
 
@@ -81,11 +82,17 @@ class FakeProvider:
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
         handler = _generate_handler or _default_generate
-        return handler(request)
+        result = handler(request)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:
         handler = _embed_handler or _default_embed
-        return handler(request)
+        result = handler(request)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     async def stream(self, request: ProviderRequest) -> AsyncIterator[StreamChunk]:
         response = await self.generate(request)
@@ -100,3 +107,6 @@ class FakeProvider:
         if not text:
             return 0
         return max(1, len(text) // 4)
+
+    def allows_data(self, classification: str) -> bool:
+        return True

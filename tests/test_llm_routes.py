@@ -6,7 +6,13 @@ import pytest
 import yaml
 
 from app.config import Environment, Settings
-from app.llm.routes import ROUTE_TIERS, load_routes, resolve_model
+from app.llm.routes import (
+    ROUTE_TIERS,
+    effective_route_timeout,
+    load_routes,
+    parse_attempt_shares,
+    resolve_model,
+)
 from app.llm.types import InvalidRequest, Unavailable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +55,8 @@ def test_every_spec_route_is_registered_with_expected_tier() -> None:
         assert routes.get(name).tier == expected_tier
     assert routes.get("intent").max_input_tokens == 2000
     assert routes.get("intent").max_output_tokens == 150
-    assert routes.get("intent").timeout_ms == 3000
+    assert routes.get("intent").timeout_ms == 6000
+    assert routes.get("guard_classifier").timeout_ms == 6000
     assert routes.get("understand").timeout_ms == 6000
     assert routes.get("summarize_cluster").timeout_ms == 20000
     assert routes.get("deep_review").max_output_tokens == 1000
@@ -123,3 +130,24 @@ def test_embed_route_rejects_openrouter_without_a_model_setting() -> None:
     settings = make_settings(openrouter_model_fast="or-fast")
     with pytest.raises(Unavailable, match="embeddings"):
         resolve_model("embed", "openrouter", settings)
+
+
+def test_route_timeout_is_configurable_by_environment_string() -> None:
+    settings = make_settings(llm_route_timeouts="intent=7000,guard_classifier=6500")
+    assert effective_route_timeout("intent", settings) == 7000
+    assert effective_route_timeout("guard_classifier", settings) == 6500
+    assert effective_route_timeout("understand", settings) == 6000
+    assert effective_route_timeout("intent", make_settings()) == 6000
+
+
+def test_bad_route_timeout_override_is_rejected() -> None:
+    for raw in ("intent", "intent=abc", "intent=0"):
+        with pytest.raises(ValueError):
+            effective_route_timeout("intent", make_settings(llm_route_timeouts=raw))
+
+
+def test_attempt_shares_are_parsed_and_validated() -> None:
+    assert parse_attempt_shares("0.5,0.5") == (0.5, 0.5)
+    for raw in ("", "0.5,0", "0.5,nope", "1.5"):
+        with pytest.raises(ValueError):
+            parse_attempt_shares(raw)

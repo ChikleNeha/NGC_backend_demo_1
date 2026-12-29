@@ -15,12 +15,16 @@ class LLMUsage(Base):
     __table_args__ = (
         Index("ix_llm_usage_route_created", "route", "created_at"),
         Index("ix_llm_usage_complaint", "complaint_id"),
+        Index("ix_llm_usage_actor_created", "actor_id", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     trace_id: Mapped[str | None] = mapped_column(Text)
     route: Mapped[str] = mapped_column(Text)
     model: Mapped[str] = mapped_column(Text)
+    provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor_role: Mapped[str | None] = mapped_column(Text, nullable=True)
     tokens_in: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     tokens_out: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     tokens_cached: Mapped[int] = mapped_column(Integer, server_default=text("0"))

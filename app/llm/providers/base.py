@@ -51,6 +51,9 @@ class BaseProvider:
             return 0
         return max(1, len(text) // 4)
 
+    def allows_data(self, classification: str) -> bool:
+        return True
+
 
 def _response_detail(response: httpx.Response) -> str:
     try:

@@ -61,8 +61,14 @@ def make_settings(**overrides: object) -> Settings:
 @pytest.fixture(autouse=True)
 def _reset_fake() -> Any:
     reset_fake()
+    llm.reset_breaker_memory()
+    llm.reset_budget_memory()
+    llm.reset_degraded_memory()
     yield
     reset_fake()
+    llm.reset_breaker_memory()
+    llm.reset_budget_memory()
+    llm.reset_degraded_memory()
 
 
 def message(text: str = "hello") -> list[ChatMessage]:
@@ -72,6 +78,8 @@ def message(text: str = "hello") -> list[ChatMessage]:
 async def test_facade_complete_records_usage() -> None:
     fake = FakeSession()
     response = await llm.complete(
+        actor_id="test-actor",
+        actor_role="citizen",
         route="intent",
         messages=message("check status"),
         system="be brief",
@@ -107,6 +115,8 @@ async def test_structured_output_is_validated_in_code() -> None:
         )
     )
     response = await llm.complete(
+        actor_id="test-actor",
+        actor_role="citizen",
         route="understand",
         messages=message("pothole on main road"),
         response_schema=Answer,
@@ -123,6 +133,8 @@ async def test_structured_output_rejects_invalid_json_and_records_outcome() -> N
     configure_fake(generate=lambda req: ProviderResponse(text="not json"))
     with pytest.raises(OutputValidationError):
         await llm.complete(
+            actor_id="test-actor",
+            actor_role="citizen",
             route="understand",
             messages=message(),
             response_schema=Answer,
@@ -137,6 +149,8 @@ async def test_structured_output_rejects_wrong_shape() -> None:
     configure_fake(generate=lambda req: ProviderResponse(text=json.dumps({"verdict": "ok"})))
     with pytest.raises(OutputValidationError):
         await llm.complete(
+            actor_id="test-actor",
+            actor_role="citizen",
             route="understand",
             messages=message(),
             response_schema=Answer,
@@ -153,6 +167,8 @@ async def test_structured_output_accepts_json_code_fence() -> None:
         )
     )
     response = await llm.complete(
+        actor_id="test-actor",
+        actor_role="citizen",
         route="understand",
         messages=message(),
         response_schema=Answer,
@@ -186,6 +202,8 @@ async def test_invalid_requests_never_call_provider(kwargs: dict[str, Any]) -> N
 
     configure_fake(generate=handler)
     values: dict[str, Any] = {
+        "actor_id": "test-actor",
+        "actor_role": "citizen",
         "route": "intent",
         "messages": message(),
         "db": cast(AsyncSession, fake),
@@ -207,6 +225,8 @@ async def test_provider_error_is_normalized_and_recorded() -> None:
     configure_fake(generate=limited)
     with pytest.raises(RateLimited):
         await llm.complete(
+            actor_id="test-actor",
+            actor_role="citizen",
             route="intent",
             messages=message(),
             db=cast(AsyncSession, fake),
@@ -220,6 +240,8 @@ async def test_missing_provider_or_model_is_unavailable() -> None:
     fake = FakeSession()
     with pytest.raises(Unavailable):
         await llm.complete(
+            actor_id="test-actor",
+            actor_role="citizen",
             route="intent",
             messages=message(),
             db=cast(AsyncSession, fake),
@@ -227,6 +249,8 @@ async def test_missing_provider_or_model_is_unavailable() -> None:
         )
     with pytest.raises(Unavailable):
         await llm.complete(
+            actor_id="test-actor",
+            actor_role="citizen",
             route="intent",
             messages=message(),
             db=cast(AsyncSession, fake),
@@ -234,6 +258,8 @@ async def test_missing_provider_or_model_is_unavailable() -> None:
         )
     with pytest.raises(Unavailable):
         await llm.complete(
+            actor_id="test-actor",
+            actor_role="citizen",
             route="intent",
             messages=message(),
             db=cast(AsyncSession, fake),
@@ -247,6 +273,8 @@ async def test_embed_uses_gateway_and_records_usage() -> None:
     fake = FakeSession()
     configure_fake(embed=lambda req: EmbeddingResponse(vectors=((0.1, 0.2),), tokens_in=4))
     result = await llm.embed(
+        actor_id="test-actor",
+        actor_role="citizen",
         texts=["hello"],
         dimensions=2,
         complaint_id=None,
@@ -281,6 +309,8 @@ async def test_embed_rejects_bad_inputs_before_calling_provider() -> None:
     for kwargs in cases:
         with pytest.raises(InvalidRequest):
             await llm.embed(
+                actor_id="test-actor",
+                actor_role="citizen",
                 db=cast(AsyncSession, fake),
                 settings=make_settings(),
                 **kwargs,
@@ -293,6 +323,8 @@ async def test_embed_dimension_mismatch_records_invalid_output() -> None:
     configure_fake(embed=lambda req: EmbeddingResponse(vectors=((0.1, 0.2, 0.3),)))
     with pytest.raises(OutputValidationError):
         await llm.embed(
+            actor_id="test-actor",
+            actor_role="citizen",
             texts=["hello"],
             dimensions=2,
             db=cast(AsyncSession, fake),
@@ -310,6 +342,8 @@ async def test_embed_provider_error_is_recorded() -> None:
     configure_fake(embed=down)
     with pytest.raises(Unavailable):
         await llm.embed(
+            actor_id="test-actor",
+            actor_role="citizen",
             texts=["hello"],
             db=cast(AsyncSession, fake),
             settings=make_settings(),
@@ -321,6 +355,8 @@ async def test_embed_has_no_cross_provider_model() -> None:
     fake = FakeSession()
     with pytest.raises(Unavailable):
         await llm.embed(
+            actor_id="test-actor",
+            actor_role="citizen",
             texts=["hello"],
             db=cast(AsyncSession, fake),
             settings=make_settings(
@@ -334,10 +370,18 @@ async def test_embed_has_no_cross_provider_model() -> None:
 async def test_fake_embed_default_is_deterministic() -> None:
     fake = FakeSession()
     first = await llm.embed(
-        texts=["same text"], db=cast(AsyncSession, fake), settings=make_settings()
+        actor_id="test-actor",
+        actor_role="citizen",
+        texts=["same text"],
+        db=cast(AsyncSession, fake),
+        settings=make_settings(),
     )
     second = await llm.embed(
-        texts=["same text"], db=cast(AsyncSession, fake), settings=make_settings()
+        actor_id="test-actor",
+        actor_role="citizen",
+        texts=["same text"],
+        db=cast(AsyncSession, fake),
+        settings=make_settings(),
     )
     assert first.vectors == second.vectors
     assert len(first.vectors[0]) == 16

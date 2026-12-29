@@ -92,6 +92,46 @@ def load_routes() -> Routes:
     return Routes(routes=parsed)
 
 
+def effective_route_timeout(route: str, settings: Settings) -> int:
+    """Route timeout from YAML, overridable per route via LLM_ROUTE_TIMEOUTS (route=ms,...)."""
+    config = load_routes().get(route)
+    raw = getattr(settings, "llm_route_timeouts", None)
+    if not raw:
+        return config.timeout_ms
+    overrides: dict[str, int] = {}
+    for entry in str(raw).split(","):
+        name, separator, value = entry.strip().partition("=")
+        if not separator or not name.strip():
+            raise ValueError("LLM_ROUTE_TIMEOUTS entries must look like route=milliseconds")
+        try:
+            timeout = int(value.strip())
+        except ValueError:
+            raise ValueError("LLM_ROUTE_TIMEOUTS values must be whole milliseconds") from None
+        if timeout <= 0:
+            raise ValueError("LLM_ROUTE_TIMEOUTS values must be positive")
+        overrides[name.strip()] = timeout
+    return overrides.get(route, config.timeout_ms)
+
+
+def parse_attempt_shares(raw: str) -> tuple[float, ...]:
+    """Parse configured fallback attempt shares (positive fractions, e.g. '0.5,0.5')."""
+    shares: list[float] = []
+    for entry in str(raw).split(","):
+        text = entry.strip()
+        if not text:
+            continue
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError("LLM_ATTEMPT_SHARES values must be numbers") from None
+        if not 0 < value <= 1:
+            raise ValueError("LLM_ATTEMPT_SHARES values must be between 0 and 1")
+        shares.append(value)
+    if not shares:
+        raise ValueError("LLM_ATTEMPT_SHARES must contain at least one value")
+    return tuple(shares)
+
+
 def resolve_model(route: str, provider: str, settings: Settings) -> str:
     """Resolve the model id for a route from environment settings only."""
     config = load_routes().get(route)

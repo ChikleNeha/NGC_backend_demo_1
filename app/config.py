@@ -91,6 +91,25 @@ class Settings(BaseSettings):
     openrouter_model_deep: str | None = None
     daily_spend_cap: float | None = None
 
+    # LLM routing/fallback, breaker, budgets, degraded mode, exporters (Phase 4 M2).
+    llm_route_timeouts: str | None = None  # e.g. "intent=6000,guard_classifier=6000"
+    llm_attempt_shares: str = "0.5,0.5"
+    llm_timeout_floor_ms: int = 250
+    llm_breaker_failures: int = 5
+    llm_breaker_window_s: int = 30
+    llm_breaker_open_s: int = 20
+    llm_breaker_successes: int = 2
+    llm_daily_tokens_citizen: int = 60_000
+    llm_daily_tokens_staff: int = 400_000
+    llm_global_daily_token_cap: int = 5_000_000
+    llm_economy_percent: int = 80
+    llm_essential_percent: int = 100
+    llm_economy_output_factor: float = 0.5
+    llm_budget_alert_percentages: str = "50,80,100"
+    llm_degraded_ttl_s: int = 300
+    openrouter_zdr: bool = True
+    langfuse_timeout_ms: int = 1000
+
     # Storage
     s3_endpoint: str | None = None
     s3_bucket: str | None = None

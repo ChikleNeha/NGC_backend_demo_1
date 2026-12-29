@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
 Current phase: 4 (Intelligence) - in progress
-Current module: Phase 4 M1 (LLM gateway, adapters, llm_usage) - complete; next M2
+Current module: Phase 4 M2 (fallback, breaker, budgets, degraded mode, Langfuse) - complete; next M3
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -37,6 +37,11 @@ Rule: one module per chat. At its end, update this file for the next one.
   DB-backed worker task tests pass; full suite 939 passed, 57 skipped; ruff check/format
   and mypy pass.
 - Phase 3 M7: seed and demo layer built alongside M6 (see below).
+- Phase 4 M2: shared-deadline fallback, Redis TTL circuit breaker/degraded/budgets,
+  actor-attributed per-attempt `llm_usage`, OpenRouter ZDR/free guard, optional Langfuse.
+  Measured live deviation from spec 7.2 recorded below. Verified: full suite 1082 passed,
+  59 skipped, 7 live deselected; live suite `-m live_llm` 6 passed, 1 skipped (NIM embedding
+  still degraded); ruff check/format and mypy pass.
 - Phase 3 end-to-end HTTP check (local stack, synthetic data, no LLM): citizen signed in
   with OTP, filed complaint GRV-933885 (category C001, Potholes, Public Works), officer
   `DEMO-OFFICER-F965FC870883A1DC` moved it `assigned` -> `in_progress` ->
@@ -137,6 +142,135 @@ Scope:
   tests could not run locally: Docker daemon unavailable (204 setup errors from existing
   testcontainers fixtures).
 
+### Module M2: fallback, circuit breaker, budgets, degraded mode, Langfuse exporter - done
+**Spec:** Phase 4 sections 7.3 (routing/fallback), 7.4 (budgets/cost), 15.3 (degraded
+mode), 16.1 (Langfuse traces), 16.2 (LLM metrics/alerts); OpenRouter ZDR rule in 7.3.
+
+**Measured deviation from spec 7.2 (approved by owner):**
+- Live latency was measured for both providers before changing any timeout (2026-12-29,
+  one completion each, 15 s measurement ceiling only; no config change during measurement):
+  NIM `intent` 1606 ms / `guard_classifier` 1730 ms; OpenRouter `intent` 1248 ms /
+  `guard_classifier` 1162 ms (all four succeeded; 4 OpenRouter requests total).
+- `intent` and `guard_classifier` route timeouts raised from 3000 ms to 6000 ms
+  (`llm_routes.yaml`, overridable via `LLM_ROUTE_TIMEOUTS`). With two configured
+  candidates the shared deadline is split 50/50, so NIM keeps 3000 ms and OpenRouter gets
+  3000 ms. This is a measured deviation from spec 7.2's 3 s target for those two routes.
+- No other route timeout was changed. Cost estimate remains 0 (no paid plan) while token
+  counting and budgets remain active.
+
+**Implemented:**
+- `app/llm/gateway.py`: shared monotonic deadline per `complete()` call; configurable
+  attempt shares (default 0.5/0.5 for two candidates; last candidate gets all remaining);
+  skip unconfigured providers/keys/models, data-disallowed providers, and open breakers;
+  skip if remaining < floor (250 ms default); never pass a timeout above remaining.
+  Fallback on `Timeout`, `RateLimited`, `Unavailable`, `QuotaExhausted`; do NOT fall back
+  on `InvalidRequest`, `ContentBlocked`, or output-schema validation failure. One
+  `llm_usage` row per provider attempt (failed and successful) with `provider`, `actor_id`,
+  `actor_role`, `cost_estimate` 0. `complete()` and `embed()` now require an explicit
+  `actor_id` and `actor_role` (`citizen`/`staff`) for per-user budgets. `embed()` still has
+  no cross-provider fallback.
+- `app/llm/breaker.py`: circuit breaker keyed by `(provider, model)`, Redis JSON state with
+  TTL (cross-worker), in-memory fallback on Redis error. Opens after 5 failures in 30 s,
+  half-open after 20 s, closes after 2 half-open successes; only fallback-eligible
+  failures count; open breaker skips provider without a call.
+- `app/llm/budgets.py`: per-user daily token budgets (citizen 60000, staff 400000),
+  global daily token cap (configurable) with normal/economy/essential modes (80%/100%
+  defaults), economy allows fast+standard only and scales output tokens; 50/80/100
+  structured-log alerts deduped per day/threshold. Redis counters with TTL, in-memory
+  fallback and fail-open on Redis loss.
+- `app/llm/degraded.py`: degraded signal with reason (`all_fallbacks_failed`,
+  `required_circuits_open`, `budget_essential`, `economy_route_blocked`) in Redis with TTL
+  (300 s default) and in-memory fallback; Redis loss never closes or blocks filing.
+- `app/llm/langfuse.py`: optional exporter, no-op when `LANGFUSE_*` unset; one generation
+  per model call grouped by trace id, masked text only, no text at all for sensitive data,
+  bounded timeout and all errors swallowed. No live Langfuse trace yet (keys blank).
+- OpenRouter: sends `provider: {zdr: true, data_collection: deny}` (`OPENROUTER_ZDR`);
+  free `:free` variants blocked for `real`/`sensitive` data via `allows_data` hook.
+  Measured finding: free OpenRouter endpoints have no ZDR route and return 404
+  "No endpoints found matching your data policy (Zero data retention)" when ZDR routing is
+  sent. The opt-in live tests send synthetic text and explicitly copy settings with
+  `openrouter_zdr=False` so free models remain testable; runtime defaults to ZDR on.
+  Both providers also intermittently return a transient 404 or timeout for healthy models
+  (verified with direct requests returning 200 immediately after); live tests retry once
+  on `Unavailable` or `Timeout` after a short delay, adding a request only when an attempt
+  fails.
+- Migration `0010_llm_usage_actor`: additive `provider`, `actor_id`, `actor_role` columns
+  and actor/created index on `llm_usage`.
+- Tests: `test_llm_fallback.py`, `test_llm_breaker.py`, `test_llm_budgets.py`,
+  `test_llm_degraded.py`, `test_llm_langfuse.py` plus updated contract/routes/facade/live/
+  usage tests. Live tests remain opt-in (`-m live_llm`) and few (no new routine calls).
+
+**M1 starting point (do not regress):**
+- `app/llm/gateway.py` `complete()` currently picks only the first provider from
+  `llm_provider_order` (`_select_provider`) and passes the full route timeout to it; there
+  is no fallback loop, no breaker, no budget check and no Langfuse export. `embed()` has no
+  fallback by design.
+- Route timeouts live in `app/llm/llm_routes.yaml`; no model ids in code/YAML. All calls
+  must stay on `llm.complete(route=...)` / `llm.embed(route="embed")`. Every provider call
+  writes an `llm_usage` row (migration 0009 is head; additive migration if needed).
+  `cost_estimate` is currently always 0 and `cache_status` always `miss`.
+- Providers: NIM -> OpenRouter -> Ollama -> degraded. OpenRouter live tests must use `:free`
+  ids; free variants must never receive real complaint data, and OpenRouter requests must
+  set zero-data-retention routing (not yet in the adapter).
+- NIM embedding is unverified/degraded: never switch `MODEL_EMBED`; on failure callers use
+  lexical search + queued embedding (implemented with duplicate detection later).
+
+**M1 fast-route budget finding (resolved in M2; see measured deviation above):**
+- Fake slow-provider test showed `complete(route="intent")` gives the primary provider the
+  full 3000 ms; primary times out at ~3000 ms, the fallback is never called, and no time
+  remains. Even with a fallback loop, reusing the full route timeout per attempt would
+  exceed "route timeout covers all attempts together".
+- Proposed fix: one monotonic deadline per call = route timeout. For each eligible
+  candidate in configured order, skip open breakers; compute `remaining_ms`; give a
+  non-final attempt only a share of remaining (e.g. configurable fraction: 0.6 for two
+  candidates, 0.5/0.3/rest for three) and the last candidate all remaining; skip if
+  remaining < floor (~250 ms). Never pass a timeout larger than remaining. Record one
+  `llm_usage` row per attempt (failed and successful) and raise the last normalized error
+  if all fail. Note: a 60/40 split on 3000 ms leaves NIM 1800 ms and OpenRouter 1200 ms;
+  live OpenRouter free fast calls measured ~2.1-2.4 s, so fast-route fallback may also need
+  a measured route-timeout adjustment (spec 7.2 says timeouts are targets until measured)
+  or acceptance that fast falls to degraded. Ask owner before changing the 3 s target.
+- Proposed TDD test: fake slow providers that sleep per `request.timeout_ms`; assert total
+  elapsed <= route timeout + tolerance, fallback is called with the remaining budget, two
+  usage rows exist, and a primary that succeeds within its share avoids the fallback.
+
+**M2 deliverables:**
+1. Fallback chain in `complete()` (not embeddings): fall back on `Timeout`, `RateLimited`,
+   `Unavailable` (5xx/retired model 404), `QuotaExhausted`; do NOT fall back on
+   `InvalidRequest`, `ContentBlocked`, or output-schema validation failure. Skip unconfigured
+   providers/models/keys. Shared deadline/per-attempt budget as above.
+2. Circuit breaker keyed by `(provider, model)` in Redis for cross-worker state (in-memory
+   fallback for local/tests): open after 5 failures in 30 s, half-open after 20 s, close
+   after 2 successes (same defaults as spec 9), configurable constants, fake-clock tests;
+   only fallback-eligible failures count; open breaker skips provider without a call.
+3. Budgets/cost: per-user daily token budget (citizen 60000, staff 400000, configurable)
+   and per-request route token cap; global daily spend cap with modes normal/economy
+   (fast+standard only, shorter outputs)/essential (templates/rules/human only) at
+   configurable percentages, alerts at 50/80/100 (use existing outbox/admin_alert or
+   structured logs; avoid duplicate alerts). Callers currently pass no user id: add an
+   explicit actor id/role (or budget context) to gateway APIs rather than silently ignoring
+   per-user budgets. Pricing is not configured and free models are 0 cost: define a
+   config/env price source keyed by model id (no hardcoded ids) or keep cost 0 and base
+   mode thresholds on tokens—confirm choice before implementing spend thresholds.
+   Useful defaults: economy at 80%, essential at 100%; per-request caps from routes.
+4. Degraded mode: detect when all fallbacks fail, required circuits are open, or budget mode
+   is essential; return/record a clear degraded signal for callers (filing still works via
+   existing rule-based flow). Full rule-based behavior per function arrives with each
+   feature module; coordinate before adding persisted degraded-reprocessing state/table.
+5. Langfuse exporter (optional, no-op when `LANGFUSE_*` unset): one trace per assistant turn
+   or graph run, generation per model call with route, model, prompt_version, tokens, cost,
+   latency, cache_status; only masked text; never sealed/raw complaint text; outage/timeout
+   never blocks or fails a request. Test with a fake exporter and a scan of exported
+   payloads for seeded PII/secrets. Langfuse keys are currently blank in `.env`; tests must
+   not need live keys.
+6. OpenRouter adapter: send zero-data-retention routing and block free variants for real
+   complaint data/sensitive cases once those flows exist (adapter capability flag/hook).
+
+**Verification for M2:** targeted fallback/budget/breaker/Langfuse tests (fake slow
+providers, fake clock, fake exporter), then full `uv run pytest` (live excluded by
+default), `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy`; update this
+file and ask owner before changing route timeouts, embedding model, or adding provider keys.
+
 ## Key files (Phase 3)
 - app/domain/: state_machine, sensitivity, audit (append_event), promises (create_promises,
   settle_promise), routing (route, assign, change_status, pick_officer), masking (mask_text),
@@ -224,12 +358,25 @@ Scope:
   'synthetic_demo'`, encrypted original text and masked copies, including the two
   synthetic Devanagari examples (`hi`, `mr`). No external model calls are made with any
   complaint text. Demo officers are not used for real department contacts.
+- Phase 4 M2: one shared monotonic deadline covers all fallback attempts; two candidates
+  split 50/50 (intent/guard_classifier 6 s -> NIM 3 s, OpenRouter 3 s, measured deviation
+  from spec 7.2). One `llm_usage` row per attempt, cost 0, actor id/role required.
+  Breaker/degraded/budget state is Redis with TTL and fails open with in-memory fallback so
+  losing Redis never blocks filing. OpenRouter always sends ZDR routing and blocks free
+  variants for real/sensitive data. Langfuse exporter is optional, masked-only, and timeout
+  isolated.
 
 ## Open
 - Phase 4 M1 live completions pass for all three tiers on NIM (`MODEL_DEEP` now same as
   `MODEL_STANDARD`) and OpenRouter free models; NIM embedding is still unverified (provider
   reports the configured embedding model degraded) and must be retried later without switching
   models.
+- Phase 4 M2 complete; live Langfuse export is unverified because `LANGFUSE_*` keys are
+  still blank (tested with fake exporter and payload scan). Real/sensitive complaint text
+  still needs name/address masking before any external model use; OpenRouter free variants
+  are blocked for real/sensitive data by the adapter hook until paid/approved models exist,
+  and free endpoints currently have no ZDR route (live synthetic tests opt out explicitly;
+  ZDR remains the runtime default).
 - Sealed reveal flow not built: `can_reveal_sealed`, step up, reason, 15 minute grant,
   `sealed_access`, audit. Sealed unclassified items cannot be decided; admin is alerted.
   With reveal, alert only if no active triage officer has the permission.

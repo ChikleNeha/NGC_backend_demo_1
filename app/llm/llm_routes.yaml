@@ -5,13 +5,13 @@ routes:
     max_input_tokens: 2000
     max_output_tokens: 150
     temperature: 0
-    timeout_ms: 3000
+    timeout_ms: 6000
   guard_classifier:
     tier: fast
     max_input_tokens: 1000
     max_output_tokens: 100
     temperature: 0
-    timeout_ms: 3000
+    timeout_ms: 6000
   slot_extraction:
     tier: fast
     max_input_tokens: 3000

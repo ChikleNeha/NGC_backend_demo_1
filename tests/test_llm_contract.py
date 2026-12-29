@@ -294,6 +294,41 @@ def test_count_tokens_is_positive(name: str) -> None:
     assert provider.count_tokens("some text here") > 0
 
 
+async def test_openrouter_sends_zero_data_retention_routing() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return _success_handler("openrouter")(request)
+
+    provider = OpenRouterProvider(
+        api_key="test-key",  # gitleaks:allow (fake test value)
+        model="configured-model",
+        base_url="http://openrouter.test/api/v1",
+        transport=httpx.MockTransport(handler),
+    )
+    await provider.generate(_chat_request())
+    assert seen[0]["provider"] == {"zdr": True, "data_collection": "deny"}
+
+
+def test_openrouter_free_variant_blocks_real_and_sensitive_data() -> None:
+    free = OpenRouterProvider(
+        api_key="test-key",  # gitleaks:allow (fake test value)
+        model="configured-model:free",
+    )
+    assert free.is_free_variant is True
+    assert free.allows_data("synthetic") is True
+    assert free.allows_data("real") is False
+    assert free.allows_data("sensitive") is False
+    paid = OpenRouterProvider(
+        api_key="test-key",  # gitleaks:allow (fake test value)
+        model="configured-model",
+    )
+    assert paid.is_free_variant is False
+    assert paid.allows_data("real") is True
+    assert paid.allows_data("sensitive") is True
+
+
 @pytest.mark.parametrize("name", ADAPTERS)
 async def test_embed_returns_vectors_or_unsupported_error(name: str) -> None:
     if name == "fake":

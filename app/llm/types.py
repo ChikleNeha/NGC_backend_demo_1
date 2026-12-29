@@ -80,6 +80,7 @@ class Capabilities:
     streaming: bool
     context_caching: bool
     max_context_tokens: int
+    free_variant: bool = False
 
 
 class LLMError(Exception):
@@ -120,6 +121,19 @@ class OutputValidationError(LLMError):
     code: ClassVar[str] = "invalid_output"
 
 
+class BudgetExceeded(LLMError):
+    code: ClassVar[str] = "budget_exceeded"
+
+
+class Degraded(LLMError):
+    code: ClassVar[str] = "degraded"
+
+
+def is_fallback_eligible(error: LLMError) -> bool:
+    """Only transient/quota failures may move to the next provider (spec 7.3)."""
+    return isinstance(error, Timeout | RateLimited | Unavailable | QuotaExhausted)
+
+
 @dataclass(frozen=True)
 class LLMResponse:
     text: str
@@ -131,6 +145,9 @@ class LLMResponse:
     tokens_out: int
     tokens_cached: int
     latency_ms: int
+    provider: str = ""
+    degraded: bool = False
+    degraded_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +156,9 @@ class EmbeddingResult:
     model: str
     tokens_in: int
     latency_ms: int
+    provider: str = ""
+    degraded: bool = False
+    degraded_reason: str | None = None
 
 
 class Provider(Protocol):
@@ -152,3 +172,5 @@ class Provider(Protocol):
     def stream(self, request: ProviderRequest) -> AsyncIterator[StreamChunk]: ...
 
     def count_tokens(self, text: str) -> int: ...
+
+    def allows_data(self, classification: str) -> bool: ...

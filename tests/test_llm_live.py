@@ -5,6 +5,7 @@ OpenRouter tests only run configured free models (ids ending in :free) so a paid
 model can never be called by accident.
 """
 
+import asyncio
 from typing import Any, cast
 
 import pytest
@@ -58,13 +59,28 @@ async def _complete_and_check(
     model: str,
 ) -> None:
     fake = FakeSession()
-    response = await llm.complete(
-        route=route,
-        messages=[ChatMessage(role="user", content="Reply with the single word OK.")],
-        db=cast(AsyncSession, fake),
-        provider_order=[provider],
-        settings=settings,
-    )
+    response = None
+    for attempt in range(2):
+        try:
+            response = await llm.complete(
+                actor_id="test-actor",
+                actor_role="citizen",
+                route=route,
+                messages=[ChatMessage(role="user", content="Reply with the single word OK.")],
+                data_classification="synthetic",
+                db=cast(AsyncSession, fake),
+                provider_order=[provider],
+                settings=settings,
+            )
+            break
+        except (Unavailable, Timeout):
+            # Providers occasionally return a transient 404 or exceed the route timeout
+            # for a healthy model; retry once so live tests prove availability without
+            # routinely adding requests (only failed attempts trigger the retry).
+            if attempt == 1:
+                raise
+            await asyncio.sleep(1.5)
+    assert response is not None
     assert response.text.strip()
     assert response.model == model
     assert fake.rows[-1].outcome == "ok"
@@ -98,9 +114,15 @@ async def test_openrouter_free_live_complete_per_tier(
             f"OPENROUTER_MODEL_{tier.upper()} is not a free model; "
             "live tests never call paid models"
         )
+    # Free OpenRouter endpoints currently have no zero-data-retention route (ZDR
+    # routing returns 404 "No endpoints found matching your data policy"). Live tests
+    # carry only synthetic text, so the opt-in live call disables ZDR routing. Normal
+    # runtime keeps OPENROUTER_ZDR=true by default, and free variants are blocked for
+    # real/sensitive data by the adapter hook.
+    live_settings = settings.model_copy(update={"openrouter_zdr": False})
     try:
         await _complete_and_check(
-            settings=settings, provider="openrouter", route=route, model=model
+            settings=live_settings, provider="openrouter", route=route, model=model
         )
     except Unavailable as error:
         pytest.fail(
@@ -119,6 +141,8 @@ async def test_nim_live_embed(live_llm_settings: Settings) -> None:
     fake = FakeSession()
     try:
         result = await llm.embed(
+            actor_id="test-actor",
+            actor_role="citizen",
             texts=["synthetic test sentence"],
             db=cast(AsyncSession, fake),
             provider_order=["nim"],

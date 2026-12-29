@@ -67,7 +67,12 @@ class OpenAICompatibleProvider(BaseProvider):
             payload["tools"] = list(request.tools)
         if not request.reasoning:
             payload["reasoning"] = {"enabled": False}
+        payload.update(self.extra_payload(request))
         return payload
+
+    def extra_payload(self, request: ProviderRequest) -> dict[str, object]:
+        """Provider-specific routing/options merged into the chat payload."""
+        return {}
 
     async def generate(self, request: ProviderRequest) -> ProviderResponse:
         data = await post_json(

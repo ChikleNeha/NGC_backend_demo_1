@@ -37,6 +37,7 @@ def build_provider(
             model=model,
             base_url=None,
             transport=transport,
+            zero_data_retention=bool(getattr(settings, "openrouter_zdr", True)),
         )
     if name == "ollama":
         return OllamaProvider(model=model, base_url=settings.ollama_base_url, transport=transport)
