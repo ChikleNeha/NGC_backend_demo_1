@@ -178,7 +178,7 @@ async def _export_generation(
     settings: Settings,
     record: GenerationRecord,
 ) -> None:
-    timeout_s = max(0.05, int(getattr(settings, "langfuse_timeout_ms", 1000)) / 1000)
+    timeout_s = max(0.05, int(getattr(settings, "langfuse_timeout_ms", 10_000)) / 1000)
     try:
         await asyncio.wait_for(exporter.record_generation(record), timeout=timeout_s)
     except Exception:

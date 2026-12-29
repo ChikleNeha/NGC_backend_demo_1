@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.llm as llm
 from app.config import Settings
+from app.llm.langfuse import flush_langfuse
 from app.llm.types import ChatMessage, Timeout, Unavailable
 
 pytestmark = pytest.mark.live_llm
@@ -84,6 +85,7 @@ async def _complete_and_check(
     assert response.text.strip()
     assert response.model == model
     assert fake.rows[-1].outcome == "ok"
+    await flush_langfuse()
 
 
 @pytest.mark.parametrize(("tier", "route"), TIERS)

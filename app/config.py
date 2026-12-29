@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     llm_budget_alert_percentages: str = "50,80,100"
     llm_degraded_ttl_s: int = 300
     openrouter_zdr: bool = True
-    langfuse_timeout_ms: int = 1000
+    langfuse_timeout_ms: int = 10_000
 
     # Storage
     s3_endpoint: str | None = None
@@ -126,6 +126,7 @@ class Settings(BaseSettings):
     langfuse_host: str | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
+    langfuse_project_id: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
 
     # Flags

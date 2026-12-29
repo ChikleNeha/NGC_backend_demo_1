@@ -39,9 +39,10 @@ Rule: one module per chat. At its end, update this file for the next one.
 - Phase 3 M7: seed and demo layer built alongside M6 (see below).
 - Phase 4 M2: shared-deadline fallback, Redis TTL circuit breaker/degraded/budgets,
   actor-attributed per-attempt `llm_usage`, OpenRouter ZDR/free guard, optional Langfuse.
-  Measured live deviation from spec 7.2 recorded below. Verified: full suite 1082 passed,
-  59 skipped, 7 live deselected; live suite `-m live_llm` 6 passed, 1 skipped (NIM embedding
-  still degraded); ruff check/format and mypy pass.
+  Measured live deviation from spec 7.2 recorded below. Verified: full suite 1083 passed,
+  59 skipped, 7 live deselected; live suite previously 6 passed, 1 skipped (NIM embedding
+  still degraded) and NIM fast-intent rechecked with a live Langfuse trace; ruff
+  check/format and mypy pass.
 - Phase 3 end-to-end HTTP check (local stack, synthetic data, no LLM): citizen signed in
   with OTP, filed complaint GRV-933885 (category C001, Potholes, Public Works), officer
   `DEMO-OFFICER-F965FC870883A1DC` moved it `assigned` -> `in_progress` ->
@@ -183,7 +184,15 @@ mode), 16.1 (Langfuse traces), 16.2 (LLM metrics/alerts); OpenRouter ZDR rule in
   (300 s default) and in-memory fallback; Redis loss never closes or blocks filing.
 - `app/llm/langfuse.py`: optional exporter, no-op when `LANGFUSE_*` unset; one generation
   per model call grouped by trace id, masked text only, no text at all for sensitive data,
-  bounded timeout and all errors swallowed. No live Langfuse trace yet (keys blank).
+  bounded timeout and all errors swallowed. Langfuse v3 `/api/public/ingestion` was shut down
+  on 2026-11-16, so the exporter now sends OTLP/JSON to `/api/public/otel/v1/traces` with
+  Bearer secret + `langfuse-project-id` (auto-resolved from `/api/public/projects` unless
+  `LANGFUSE_PROJECT_ID` is set) + `x-langfuse-ingestion-version: 4`. Export runs in a
+  bounded background task (`10 s` default) so remote latency does not delay model responses;
+  `flush_langfuse()` drains pending exports for live checks/shutdown. Live verified
+  2026-12-29 with a synthetic NIM `intent` call: trace
+  `https://us.cloud.langfuse.com/project/cmy8ydcsk00n2ad0eouvjmls2/traces/ac23231545ade78b76d95540fcb68865`
+  shows generation type, model, 23 input / 2 output tokens, cost 0, input/output text.
 - OpenRouter: sends `provider: {zdr: true, data_collection: deny}` (`OPENROUTER_ZDR`);
   free `:free` variants blocked for `real`/`sensitive` data via `allows_data` hook.
   Measured finding: free OpenRouter endpoints have no ZDR route and return 404
@@ -371,12 +380,11 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   `MODEL_STANDARD`) and OpenRouter free models; NIM embedding is still unverified (provider
   reports the configured embedding model degraded) and must be retried later without switching
   models.
-- Phase 4 M2 complete; live Langfuse export is unverified because `LANGFUSE_*` keys are
-  still blank (tested with fake exporter and payload scan). Real/sensitive complaint text
-  still needs name/address masking before any external model use; OpenRouter free variants
-  are blocked for real/sensitive data by the adapter hook until paid/approved models exist,
-  and free endpoints currently have no ZDR route (live synthetic tests opt out explicitly;
-  ZDR remains the runtime default).
+- Phase 4 M2 complete; live Langfuse trace verified with synthetic data on 2026-12-29 (see
+  M2 above). Real/sensitive complaint text still needs name/address masking before any
+  external model use; OpenRouter free variants are blocked for real/sensitive data by the
+  adapter hook until paid/approved models exist, and free endpoints currently have no ZDR
+  route (live synthetic tests opt out explicitly; ZDR remains the runtime default).
 - Sealed reveal flow not built: `can_reveal_sealed`, step up, reason, 15 minute grant,
   `sealed_access`, audit. Sealed unclassified items cannot be decided; admin is alerted.
   With reveal, alert only if no active triage officer has the permission.

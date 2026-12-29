@@ -15,6 +15,7 @@ from app.llm.langfuse import (
     LangfuseExporter,
     NoopExporter,
     build_exporter,
+    flush_langfuse,
     safe_export_text,
 )
 from app.llm.providers.fake import configure_fake, reset_fake
@@ -58,6 +59,13 @@ def make_settings(**overrides: object) -> Settings:
     }
     values.update(overrides)
     return Settings.model_construct(**cast(Any, values))
+
+
+def span_attributes(payload: dict[str, Any]) -> dict[str, str]:
+    spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    return {
+        attribute["key"]: attribute["value"]["stringValue"] for attribute in spans[0]["attributes"]
+    }
 
 
 def message(text: str) -> list[ChatMessage]:
@@ -187,11 +195,14 @@ async def test_langfuse_payload_scan_contains_no_pii_or_secrets() -> None:
     assert "9876543210" not in payload
     assert "sk-secret-value" not in payload
     body = exporter.build_payload(record)
-    assert body["metadata"]["route"] == "understand"
-    assert body["metadata"]["model"] == "configured-model"
-    assert body["metadata"]["prompt_version"] == "v2"
-    assert body["metadata"]["cost_estimate"] == 0.0
-    assert body["metadata"]["cache_status"] == "miss"
+    attributes = span_attributes(body)
+    assert attributes["langfuse.observation.metadata.route"] == "understand"
+    assert attributes["langfuse.observation.metadata.model"] == "configured-model"
+    assert attributes["langfuse.observation.metadata.prompt_version"] == "v2"
+    assert attributes["langfuse.observation.metadata.cost_estimate"] == "0.0"
+    assert attributes["langfuse.observation.metadata.cache_status"] == "miss"
+    usage = json.loads(attributes["langfuse.observation.usage_details"])
+    assert usage == {"input": 10, "output": 5, "total": 15}
 
 
 async def test_exporter_failure_or_timeout_never_fails_completion() -> None:
@@ -221,12 +232,15 @@ async def test_exporter_failure_or_timeout_never_fails_completion() -> None:
     assert response.text == "ok"
 
 
-async def test_langfuse_http_exporter_posts_generation_batch() -> None:
+async def test_langfuse_http_exporter_posts_otlp_span() -> None:
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, json={"success": True})
+        if request.url.path == "/api/public/projects":
+            assert request.headers["authorization"] == "Bearer sk-test"
+            return httpx.Response(200, json={"data": [{"id": "project-1"}]})
+        return httpx.Response(200, json={"partialSuccess": {}})
 
     exporter = LangfuseExporter(
         host="http://langfuse.test",
@@ -236,8 +250,8 @@ async def test_langfuse_http_exporter_posts_generation_batch() -> None:
         transport=httpx.MockTransport(handler),
     )
     record = GenerationRecord(
-        trace_id="trace-3",
-        generation_id="gen-3",
+        trace_id="a" * 32,
+        generation_id="12345678-1234-5678-1234-567812345678",
         route="intent",
         model="configured-model",
         provider="nim",
@@ -253,12 +267,56 @@ async def test_langfuse_http_exporter_posts_generation_batch() -> None:
         output_text="ok",
     )
     await exporter.record_generation(record)
-    assert len(seen) == 1
-    assert str(seen[0].url) == "http://langfuse.test/api/public/ingestion"
-    payload = json.loads(seen[0].content)
-    assert payload["batch"][0]["type"] == "generation-create"
-    body = payload["batch"][0]["body"]
-    assert body["traceId"] == "trace-3"
-    assert body["metadata"]["latency_ms"] == 42
+    await flush_langfuse(timeout_s=2)
+
+    assert [request.url.path for request in seen] == [
+        "/api/public/projects",
+        "/api/public/otel/v1/traces",
+    ]
+    post = seen[1]
+    assert post.headers["authorization"] == "Bearer sk-test"
+    assert post.headers["langfuse-project-id"] == "project-1"
+    assert post.headers["x-langfuse-ingestion-version"] == "4"
+    payload = json.loads(post.content)
+    span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert span["traceId"] == "a" * 32
+    assert span["spanId"] == "1234567812345678"
+    assert int(span["endTimeUnixNano"]) - int(span["startTimeUnixNano"]) == 42_000_000
+    attributes = span_attributes(payload)
+    assert attributes["langfuse.observation.type"] == "generation"
+    assert attributes["langfuse.observation.model.name"] == "configured-model"
+    assert attributes["langfuse.observation.metadata.latency_ms"] == "42"
+    assert attributes["langfuse.observation.input"] == "masked"
+    assert attributes["langfuse.observation.output"] == "ok"
     assert "sk-test" not in json.dumps(payload)
-    assert seen[0].headers["authorization"].startswith("Basic ")
+
+
+async def test_langfuse_http_error_is_swallowed() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(410, json={"message": "deprecated"})
+
+    exporter = LangfuseExporter(
+        host="http://langfuse.test",
+        public_key="pk-test",
+        secret_key="sk-test",
+        project_id="project-1",
+        timeout_ms=500,
+        transport=httpx.MockTransport(handler),
+    )
+    record = GenerationRecord(
+        trace_id="trace-4",
+        generation_id="gen-4",
+        route="intent",
+        model="configured-model",
+        provider="nim",
+        prompt_version=None,
+        tokens_in=1,
+        tokens_out=1,
+        tokens_cached=0,
+        cost_estimate=0.0,
+        latency_ms=10,
+        cache_status="miss",
+        outcome="ok",
+    )
+    await exporter.record_generation(record)
+    await flush_langfuse(timeout_s=2)
