@@ -34,6 +34,7 @@ class Citizen(Base):
     email_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
     email_key_id: Mapped[str | None] = mapped_column(Text)
     preferred_language: Mapped[str] = mapped_column(Text, server_default=text("'en'"))
+    discreet_messages: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
 
 

@@ -13,6 +13,7 @@ from app.api import (
     admin_invitations,
     admin_policy,
     admin_staff,
+    assistant,
     auth,
     complaints,
     health,
@@ -51,6 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             create_redis_client(config.redis_cache_url),
         )
         db = create_session_factory(app.state.engine)
+        app.state.session_factory = db
         cache = app.state.redis_clients[1]
         limiter = RateLimiter(cache)
         app.state.auth = AuthServices(
@@ -110,4 +112,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(intake.router)
     app.include_router(reference.router)
     app.include_router(complaints.router)
+    app.include_router(assistant.router)
     return app

@@ -30,6 +30,12 @@ routes:
     max_output_tokens: 200
     temperature: 0
     timeout_ms: 6000
+  assistant_chat:
+    tier: fast
+    max_input_tokens: 8000
+    max_output_tokens: 500
+    temperature: 0.2
+    timeout_ms: 8000
   rerank:
     tier: fast
     max_input_tokens: 6000

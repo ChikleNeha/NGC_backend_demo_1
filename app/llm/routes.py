@@ -26,6 +26,7 @@ ROUTE_TIERS: dict[str, Tier] = {
     "understand": "fast",
     "verifier": "fast",
     "rerank": "fast",
+    "assistant_chat": "fast",
     "planner": "standard",
     "respond_citizen": "standard",
     "respond_staff": "standard",

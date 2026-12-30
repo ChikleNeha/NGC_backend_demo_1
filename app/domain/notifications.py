@@ -98,6 +98,9 @@ STAFF_TEMPLATES: dict[str, str] = {
     TOPIC_ESCALATION_OWNER: (
         "Complaint {reference} has been escalated to you. Sign in to review it."
     ),
+    "admin_alert.assistant_escalation": (
+        "Admin alert: a citizen asked for a person on conversation {reference}. Sign in to review."
+    ),
     TOPIC_OUTBOX_DEAD: (
         "Admin alert: queued event {outbox_id} for topic {topic} could not be delivered."
         " Sign in to review."

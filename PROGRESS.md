@@ -1,7 +1,7 @@
 # Constellation Civic: progress
 
-Current phase: 4 (Intelligence) - in progress
-Current module: Ext1 Slice 1B open cases, fields and new intake - complete; Ext1 Slice 1C local policy batch checker - complete; next E1C demo walkthrough / E2/E4 follow-ups
+Current phase: 5 (Assistant) - Slice 5B done
+Current module: Phase 5 Slice B (write tools + pending confirmations) complete; next: Phase 5 Slice C (edge cases + staff tools)
 Rule: one module per chat. At its end, update this file for the next one.
 
 ## Done
@@ -459,6 +459,51 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
 - app/domain/policy_check.py, app/cli.py (policy-check command)
 - tests/test_ext1_policy.py; updated tests/test_intake_api.py, tests/test_workers.py
 
+## Ext8: Work order and task management - addendum A6 ✅ COMPLETE (WIP cleaned)
+- Migration `0015_work_orders.py` (revises `0014`): additive columns on existing
+  `work_orders` (`task_key` nullable + unique, `title`, `due_at` indexed,
+  `last_progress_at`, `is_required`, `loop_blocked`), `complaint_id` made nullable
+  (stand-alone orders; routing/policy orders have no task key so `task_key` stays
+  nullable). New tables `task_dependencies` and `task_transfers` (FKs to
+  `work_orders.task_key`). `task_templates` was in the WIP but dropped (unreferenced).
+- `app/db/models/task_dependencies.py`, `task_transfers.py`; `WorkOrder` extended.
+- `app/domain/work_orders.py`, `app/api/staff_work_orders.py`: fixed from WIP
+  (from_dept, reason_hash, prerequisite query, reversed dependency rows, UUID task
+  keys, timezone handling); duplicate internal route handlers removed.
+- `app/domain/demo.py`: demo work orders derive departments from loaded categories
+  (no hardcoded D022); idempotent on re-seed; `demo_officers` counts demo staff.
+- `tests/test_ext7_escalation.py` rewritten as self-contained suite (10 passed);
+  `tests/test_demo.py` zip fix; `tests/test_models.py` adds task tables.
+- Validation: full suite 1184 passed, 59 skipped (17 pre-existing ERRORS in the old
+  ext7 stub, now fixed); ruff check/format and mypy pass.
+
+## Phase 5 (Assistant) - build plan (spec §8-§10)
+
+Phase 5 is the largest phase; it is split so every slice is independently shippable.
+Do NOT add tools whose data source does not exist yet (defer to Phase 6 / Ext6).
+
+- **Slice 5A - conversation core (next session)**: migration `0016_assistant`
+  (`conversations`, `conversation_turns` masked text only, `tool_calls`);
+  `app/domain/assistant/` with `context_builder.py` (only place prompt text is
+  concatenated, §8.2 order and token budgets), versioned prompt files
+  `prompts/assistant/system/v1.md`, `policy_digest/v1.md`, `state.py` (§8.4 states,
+  24h idle close, 10 min confirmation expiry), `tools/registry.py` (ToolSpec,
+  §9.1 execution wrapper steps 1-9, envelope and error codes); 3 read tools
+  (`lookup_complaint`, `list_my_complaints`, `get_policy_info`) reusing existing
+  domain code; `POST /v1/assistant/chat`, `GET/DELETE /v1/assistant/conversations/{id}`;
+  degraded-mode deterministic reply; tests `tests/test_assistant_core.py`.
+- **Slice 5B - write tools + confirmations (§8.5)**: pending confirmations table
+  (`confirmation_id`, `args_hash`, encrypted args, expires_at, single use);
+  `submit_complaint`, `add_complaint_info`, `confirm_resolution`,
+  `update_preferences`, `escalate_to_human`; idempotency key = confirmation_id;
+  rate limits (submit 5/hour, escalate 10/hour).
+- **Slice 5C - edge cases (§10) + staff tools**: the §10 table as required behaviours
+  and tests; `summarize_case`, `draft_reply`, `get_decision_trace`; guard/retrieved
+  text boundaries (Ext2 `guard_retrieved_text`/`prepare_untrusted_for_model`).
+- **Slice 5D - knowledge and similarity (after Phase 6 index)**: `search_knowledge`,
+  `find_similar_complaints`, `search_complaints`, `get_cluster_summary`,
+  `apply_cluster_action`, `get_area_issue_status`.
+
 ## Key files (Ext2)
 - migrations/versions/0012_security_flags.py; app/db/models/security.py (SecurityFlag)
 - app/domain/guard.py (scan_text, normalize_text, flag_injection, guard_text,
@@ -677,3 +722,145 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
 
 ## Open problems (from earlier phases)
 - Consolidated into `Open` above; sealed reveal remains the main functional blocker.
+
+## Phase 5 Slice A: Assistant conversation core (spec §8.1–§8.5, §9.1) ✅ COMPLETE
+- Migration `0016_assistant.py` (revision `0016`, down_revision `0015`): `conversations`
+  (id, subject_id FK citizens CASCADE, state in open/awaiting_clarification/
+  awaiting_confirmation/handed_off/closed, language in en/mr/hi, summary_text,
+  summary_turn_count, created_at, updated_at, closed_at), `conversation_turns`
+  (turn_id, conversation_id FK CASCADE, role in user/assistant, text_masked only,
+  intent, tier, created_at), `tool_calls` (call_id, conversation_id, turn_id,
+  tool_name, args_masked jsonb, result_masked jsonb, status in ok/error, duration_ms,
+  error_code, created_at) with check constraints and indexes; downgrade drops all three
+  indexes/tables cleanly.
+- `app/db/models/assistant.py` models exported in `app/db/models/__init__.py`;
+  `tests/test_models.py` expected table set updated.
+- `app/domain/assistant/`:
+  - `context_builder.py` — the only place prompt text is concatenated. Fixed §8.2 order
+    (system → policy digest → tool specs → summary → last 6 turns → facts → evidence →
+    current message) with per-section token budgets. Truncation: drop oldest turns first,
+    then lowest-ranked chunks; never drops system prompt, tool specs or the current
+    message (raises `ContextBudgetExceeded` → 422 "shorten your message"). English
+    prompts, reply-language line in the digest. `PROMPT_VERSION` is recorded on every
+    LLM call. `prompts/assistant/system/v1.md` and `prompts/assistant/policy_digest/v1.md`
+    added; `load_prompt` now accepts nested names (`assistant/system`).
+  - `state.py` — §8.4 state machine (`can_transition`, `transition`, `close_if_idle` 24h,
+    `confirmation_expired` 10 min, `assistant_is_silent`).
+  - `messages.py` — en/mr/hi deterministic catalog (unavailable, handed_off_ack,
+    shorten, out_of_scope).
+  - `tools/registry.py` — `ToolSpec` dataclass (name, version, description, strict input/
+    output models, permissions, side_effects, confirmation_mode, timeout_ms, retry,
+    rate_limit, cache, handler + optional authorize/redact/source_ids) and the §9.1
+    execution wrapper in order: authorize → validate (extra forbidden) → confirmation/
+    idempotency → rate limit → breaker → timeout ≤ remaining turn budget → retry →
+    validate output + 16 KB cut + redaction → tool_calls record + masked trace log.
+    Envelope shapes (`ToolSuccess`/`ToolFailure`) and all 12 error codes exactly as
+    §9.1; `FORBIDDEN` maps to `NOT_FOUND` for reads. In-process sliding-window rate
+    limiter (reset helper for tests).
+  - `tools/read_tools.py` — `lookup_complaint` (owner/officer-in-dept/admin, sealed →
+    generic label, no text; non-authorized → NOT_FOUND), `list_my_complaints` (citizen
+    own only, limit 1–20), `get_policy_info` (active snapshot with legacy fallback;
+    `sensitive` shown to staff only, nulled for citizens). Thin wrappers over
+    `app/domain/complaint_views.py` (shared with the REST API; `app/api/complaints.py`
+    now delegates to it).
+- `app/domain/assistant/chat.py` + `llm_gateway.py`: masks the message, persists the
+  user turn (masked), builds context, calls the gateway route `assistant_chat`
+  (fast tier, added to `llm_routes.yaml`/`ROUTE_TIERS`), runs up to 3 tool calls in
+  parallel (reads only; unknown/unauthorized tool names are rejected), persists tool
+  calls + assistant turn (masked), writes an `assistant_turn` audit event. Degraded
+  mode check (`DegradedStore.get("assistant_chat")`) returns the localized template
+  reply and never calls the model. Assistant replies are re-masked before storing.
+- `app/api/assistant.py` mounted in `app/main.py` (`app.state.session_factory`):
+  `POST /v1/assistant/chat` (citizen auth, idempotent via `claim`), `GET
+  /v1/assistant/conversations/{id}` and `DELETE` (owner only; delete cascades turns and
+  tool calls, writes `assistant_conversation_deleted` audit).
+- Not added (reserved for 5B+): write tools, confirmations table, knowledge/similarity/
+  cluster tools, staff assistant endpoints.
+- Tests: `tests/test_assistant_core.py` — 16 passed (context order + truncation order,
+  state transitions/idle close/confirmation expiry, tool wrapper ordering incl.
+  authorization-before-validation, sealed redaction, 16 KB cut, concurrent 3-read fan-out,
+  masked persistence/masking, tool call summary, degraded-mode template, owner-only
+  GET/DELETE, tombstone). Verified: ruff check, ruff format --check, mypy pass.
+
+## Phase 5 Slice B: Assistant write tools + pending confirmations (spec §8.5, §9.1, §9.2) ✅ COMPLETE
+- Migration `0017_confirmations.py` (revision `0017`, down_revision `0016`): adds
+  `citizens.discreet_messages` (int, default 1) and `pending_confirmations`
+  (`confirmation_id` text PK, `conversation_id` FK conversations CASCADE, `user_id` FK
+  citizens CASCADE, `tool_name`, `args_hash`, encrypted `args_enc`/`args_key_id`,
+  `summary_text`, `expires_at` timestamptz, `status` in pending/confirmed/cancelled/
+  expired, `created_at`, `consumed_at`); indexes on conversation and (user_id, status);
+  reversible downgrade. `PendingConfirmation` exported in `app/db/models/__init__.py`;
+  `tests/test_models.py` expected table set updated.
+- `app/domain/assistant/confirmations.py`: `args_hash_of` (sha256 over sorted JSON),
+  deterministic en/mr/hi `render_summary` from a code catalog, `create_confirmation`
+  (encrypts args with `FieldCipher` + AAD `pending_confirmations.args:<id>`, sets
+  conversation `awaiting_confirmation`), `expire_confirmations` (lazy, on read, reopens
+  conversation), `list_confirmations`, `get_confirmation`, `decide_confirmation`
+  (confirm/cancel), `validate_for_execution` (same id + same user + same tool + matching
+  args hash, pending, not expired, single use), `consume_confirmation` (marks confirmed
+  and returns conversation to open).
+- `app/domain/assistant/tools/registry.py`: `ToolContext` gained optional `settings`;
+  wrapper step 3 validates a write's confirmation against the exact args hash
+  (CONFIRMATION_REQUIRED on mismatch/expired/used), writes never retry without a
+  confirmation id (up to 2 with it), consumption happens once after success, an optional
+  shared session lets a write execute and commit in the caller's transaction.
+  `execute_tool` also accepts an optional `session`.
+- `app/domain/assistant/tools/write_tools.py`: five thin wrappers registered for the
+  correct roles:
+  - `submit_complaint` (citizen, confirmation required, 5/hour) wraps
+    `app.domain.submit.submit_complaint`; never depends on the LLM.
+  - `add_complaint_info` (citizen, confirmation required) owner-only note/attachments,
+    masked note, awaiting_info -> in_progress.
+  - `confirm_resolution` (citizen, confirmation required) same rules as the confirm
+    endpoint (closed / reopened+escalated; CONFLICT/NOT_FOUND/POLICY_BLOCKED).
+  - `update_preferences` (citizen, confirmation required) language/discreet, sensitive
+    complaints keep discreet true.
+  - `escalate_to_human` (any authenticated, no confirmation, 10/hour) sets conversation
+    `handed_off`, writes an `assistant_escalation` outbox event (`priority=critical` on
+    crisis) and a system audit event, returns localized expected-response text.
+- `app/domain/assistant/chat.py`: a model-proposed write is validated and staged as a
+  pending confirmation (never executed); the chat result additively returns
+  `confirmation_id`/`summary_text` when CONFIRMATION_REQUIRED, and any turn with a write
+  runs its tool calls sequentially. `app/domain/assistant/messages.py` adds
+  `escalation_expected_response`; `notifications.py` adds
+  `admin_alert.assistant_escalation`.
+- `app/api/assistant.py`: chat response additively includes `confirmation_id` and
+  `summary_text`; new citizen endpoints `GET /v1/assistant/conversations/{id}/confirmations`,
+  `POST /v1/assistant/confirmations/{id}/confirm` and `/cancel` (owner only, single-use,
+  expiry-checked, args-hash checked, idempotent via `claim()`). The model call never
+  executes a write. No knowledge/similarity/cluster tools or staff assistant endpoints.
+- Tests: `tests/test_assistant_confirmations.py` — 16 passed (create/single-use confirm,
+  args_hash mismatch, expiry, owner-only, cancel, encrypted args never plaintext, each write
+  tool happy path + forbidden cases, submit rate limit, escalate crisis priority, chat
+  staging + confirm idempotent replay, masked args in tool_calls). Migration/tests pass
+  (`test_migrations` alembic check, `test_models`, `test_assistant_core`).
+  Verified: `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy app/` pass.
+- Follow-up (live smoke): v1 prompts forbade all writes, which contradicted the 5B write
+  tools. Added `prompts/assistant/{system,policy_digest}/v2.md` describing write tools and
+  the confirmation flow (propose, wait for confirmation, never claim an action unless a
+  tool result says so) and bumped `SYSTEM_PROMPT_VERSION`/`POLICY_DIGEST_VERSION` to `v2`
+  in `context_builder.py`. Added opt-in `tests/test_assistant_live.py` (`-m live_llm`,
+  synthetic text, NIM + free OpenRouter): the model proposes `update_preferences` for a
+  language change and `escalate_to_human` for "I want to talk to a person". Live run:
+  NIM 2 passed; OpenRouter free endpoints returned `RateLimited` (external throttle, same
+  behaviour as the existing live tests). Full edge-case evaluation deferred to 5C.
+
+## Key files (Phase 5 Slice B)
+- migrations/versions/0017_confirmations.py
+- app/db/models/assistant.py (PendingConfirmation), app/db/models/identity.py (Citizen.discreet_messages)
+- app/domain/assistant/confirmations.py
+- app/domain/assistant/tools/{registry.py,write_tools.py}
+- app/domain/assistant/{chat.py,messages.py}
+- app/api/assistant.py
+- tests/test_assistant_confirmations.py
+
+## Key files (Phase 5 Slice A)
+- migrations/versions/0016_assistant.py
+- app/db/models/assistant.py
+- app/domain/assistant/{context_builder.py,state.py,messages.py,chat.py,llm_gateway.py}
+- app/domain/assistant/tools/{registry.py,read_tools.py}
+- app/domain/complaint_views.py
+- app/api/assistant.py
+- prompts/assistant/{system,policy_digest}/v1.md (now v2)
+- tests/test_assistant_core.py
+- tests/test_assistant_live.py (opt-in live smoke, Slice B follow-up)

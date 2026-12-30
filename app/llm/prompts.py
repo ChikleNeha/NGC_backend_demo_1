@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*(?:/[a-z][a-z0-9_]*)*$")
 VERSION_PATTERN = re.compile(r"^v[1-9][0-9]*$")
 DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "prompts"
 

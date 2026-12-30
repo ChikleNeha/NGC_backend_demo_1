@@ -1,3 +1,9 @@
+from app.db.models.assistant import (
+    Conversation,
+    ConversationTurn,
+    PendingConfirmation,
+    ToolCall,
+)
 from app.db.models.complaint import (
     Complaint,
     ComplaintEvent,
@@ -42,6 +48,8 @@ __all__ = [
     "Citizen",
     "Complaint",
     "ComplaintEvent",
+    "Conversation",
+    "ConversationTurn",
     "DemoClock",
     "Department",
     "EscalationAssignment",
@@ -57,6 +65,7 @@ __all__ = [
     "Notification",
     "OtpChallenge",
     "Outbox",
+    "PendingConfirmation",
     "PolicyCategory",
     "PolicyDepartment",
     "PolicyField",
@@ -71,5 +80,6 @@ __all__ = [
     "StatusTransition",
     "TaskDependency",
     "TaskTransfer",
+    "ToolCall",
     "WorkOrder",
 ]

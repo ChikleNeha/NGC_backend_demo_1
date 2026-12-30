@@ -40,6 +40,10 @@ def test_only_expected_tables_are_registered() -> None:
         "escalation_events",
         "task_dependencies",
         "task_transfers",
+        "conversations",
+        "conversation_turns",
+        "tool_calls",
+        "pending_confirmations",
     }
 
 
