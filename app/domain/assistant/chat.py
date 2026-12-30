@@ -32,7 +32,15 @@ from app.domain.assistant.context_builder import (
     TurnRecord,
     build_context,
 )
+from app.domain.assistant.intent import classify_intent, resolve_nav_hint
 from app.domain.assistant.messages import catalog_message
+from app.domain.assistant.rag import (
+    GROUNDED_INSTRUCTIONS,
+    GroundedAnswer,
+    attach_citations,
+    retrieve_evidence,
+    sanitize_citations,
+)
 from app.domain.assistant.state import (
     ConversationState,
     assistant_is_silent,
@@ -58,6 +66,7 @@ from app.domain.masking import mask_text
 
 ASSISTANT_ROUTE = "assistant_chat"
 MAX_TOOL_CALLS = 3
+FILING_CONFIRMATION_TOOL = "start_complaint_filing"
 
 _logger = structlog.get_logger(__name__)
 
@@ -99,6 +108,8 @@ class ChatResult:
     language: str
     confirmation_id: str | None = None
     summary_text: str | None = None
+    nav_hint: str | None = None
+    citations: tuple[str, ...] = ()
 
 
 async def _citizen_language(session: AsyncSession, citizen_id: str) -> str:
@@ -533,6 +544,84 @@ async def _record_review_alert(
     return review_id
 
 
+async def _stage_filing_confirmation(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    principal: Principal,
+    conversation_id: str,
+    language: str,
+) -> tuple[str, str]:
+    async with session_factory() as session:
+        row = await create_confirmation(
+            session,
+            FieldCipher.from_settings(settings),
+            conversation_id=conversation_id,
+            user_id=principal.subject_id,
+            tool_name=FILING_CONFIRMATION_TOOL,
+            args={"conversation_id": conversation_id},
+            language=language,
+            now=datetime.now(UTC),
+        )
+        await session.commit()
+        return row.confirmation_id, row.summary_text
+
+
+async def _rag_answer(
+    *,
+    db: AsyncSession,
+    principal: Principal,
+    settings: Settings,
+    query: str,
+    language: str,
+    turns: list[TurnRecord],
+    summary: str | None,
+    trace_id: str | None,
+    conversation_id: str,
+) -> tuple[str, tuple[str, ...]]:
+    """Retrieve role-scoped evidence and ask the gateway for a grounded, cited answer."""
+    try:
+        bundle = await retrieve_evidence(db, principal, query, settings=settings)
+    except Exception:
+        _logger.warning("assistant.rag_retrieval_failed")
+        return catalog_message("unavailable", language), ()
+    if not bundle.evidence_sufficient:
+        return catalog_message("evidence_insufficient", language), ()
+    try:
+        context = build_context(
+            language=language,
+            role=principal.role,
+            current_message=query,
+            turns=turns,
+            summary=summary,
+            tool_specs=(),
+            evidence=bundle.chunks,
+        )
+        response = await llm_gateway.complete(
+            route=ASSISTANT_ROUTE,
+            system=f"{context.system}\n\n{GROUNDED_INSTRUCTIONS}",
+            messages=context.messages(),
+            response_schema=GroundedAnswer,
+            prompt_version="assistant/grounded/v1",
+            actor_id=principal.subject_id,
+            actor_role="staff" if principal.role in ("officer", "admin") else "citizen",
+            data_classification="real",
+            db=db,
+            trace_id=trace_id,
+            metadata={"conversation_id": conversation_id},
+            settings=settings,
+        )
+    except Exception:
+        return catalog_message("unavailable", language), ()
+    parsed = response.parsed
+    if not isinstance(parsed, GroundedAnswer):
+        return catalog_message("unavailable", language), ()
+    citations = sanitize_citations(parsed.citations, bundle)
+    answer = parsed.reply.strip() or catalog_message("evidence_insufficient", language)
+    reply = attach_citations(mask_text(answer), citations)
+    return reply, tuple(citations)
+
+
 async def run_chat(
     *,
     db: AsyncSession,
@@ -615,6 +704,8 @@ async def run_chat(
             prefixes.append(catalog_message("abuse_calm", reply_language))
 
     assistant_intent: str | None = None
+    nav_hint: str | None = None
+    citations: list[str] = []
     rule_ids = guard_result.rule_ids
     privilege_only = (
         guard_result.flagged
@@ -679,133 +770,213 @@ async def run_chat(
                 session_factory, conversation_id=conv_id, exclude_turn_id=user_turn_id
             )
             tool_specs = registry().for_role(principal.role)
-            try:
-                context = build_context(
-                    language=reply_language,
-                    role=principal.role,
-                    current_message=message_masked,
-                    turns=turns,
-                    summary=summary,
-                    tool_specs=tool_specs,
-                )
-            except ContextBudgetExceeded:
-                raise AppError(
-                    ErrorCode.VALIDATION_ERROR, "Your message is too long. Please shorten it."
-                ) from None
-
             degraded = await llm_gateway.is_degraded(settings)
+            intent_result = None
             if not degraded:
-                planned: list[PlannedToolCall] = []
-                plan_confidence: float | None = None
-                plan_choices: list[str] = []
-                try:
-                    plan = await _complete(
+                intent_result = await classify_intent(
+                    db=db,
+                    settings=settings,
+                    principal=principal,
+                    message=message_masked,
+                    trace_id=trace_id,
+                    conversation_id=conv_id,
+                )
+            nav_hint = resolve_nav_hint(intent_result)
+            handled = False
+
+            if intent_result is not None and intent_result.intent == "navigation":
+                reply = catalog_message("navigation_hint", reply_language)
+                assistant_intent = "navigation"
+                handled = True
+            elif intent_result is not None and intent_result.intent in (
+                "complaint_filing",
+                "mixed",
+            ):
+                if intent_result.intent == "mixed":
+                    chat_reply, chat_citations = await _rag_answer(
                         db=db,
-                        settings=settings,
                         principal=principal,
-                        context=context,
-                        schema=AssistantPlan,
+                        settings=settings,
+                        query=message_masked,
+                        language=reply_language,
+                        turns=turns,
+                        summary=summary,
                         trace_id=trace_id,
                         conversation_id=conv_id,
                     )
-                    if not isinstance(plan, AssistantPlan):
-                        raise llm_gateway.OutputValidationError("assistant plan was not parsed")
-                    reply = plan.reply.strip() or reply
-                    planned = plan.tool_calls[:MAX_TOOL_CALLS]
-                    plan_confidence = plan.intent_confidence
-                    plan_choices = plan.choices
-                except llm_gateway.LLMError:
-                    planned = []
-
-                ambiguous = (
-                    plan_confidence is not None and 0.5 <= plan_confidence <= 0.8 and not planned
+                    if chat_citations:
+                        reply = chat_reply
+                        citations = list(chat_citations)
+                confirmation_id, summary_text = await _stage_filing_confirmation(
+                    session_factory=session_factory,
+                    settings=settings,
+                    principal=principal,
+                    conversation_id=conv_id,
+                    language=reply_language,
                 )
-                if ambiguous:
-                    attempts = sum(1 for intent in recent_intents if intent == "clarify")
-                    clarification = edge_cases.build_clarification(
-                        plan_choices, attempts=attempts, language=reply_language
+                question = catalog_message("ask_file_complaint", reply_language)
+                if reply == catalog_message("unavailable", reply_language) or not reply:
+                    reply = question
+                elif question not in reply:
+                    reply = f"{reply}\n{question}"
+                state = ConversationState.AWAITING_CONFIRMATION.value
+                assistant_intent = (
+                    "complaint_filing"
+                    if intent_result.intent == "complaint_filing"
+                    else "mixed_chat_filing"
+                )
+                await _set_conversation_state(session_factory, conv_id, state)
+                handled = True
+            elif intent_result is not None and intent_result.intent == "chat":
+                rag_reply, rag_citations = await _rag_answer(
+                    db=db,
+                    principal=principal,
+                    settings=settings,
+                    query=message_masked,
+                    language=reply_language,
+                    turns=turns,
+                    summary=summary,
+                    trace_id=trace_id,
+                    conversation_id=conv_id,
+                )
+                reply = rag_reply
+                citations = list(rag_citations)
+                assistant_intent = "chat"
+                handled = True
+
+            if not handled:
+                try:
+                    context = build_context(
+                        language=reply_language,
+                        role=principal.role,
+                        current_message=message_masked,
+                        turns=turns,
+                        summary=summary,
+                        tool_specs=tool_specs,
                     )
-                    if clarification.offer_person:
-                        reply = await escalate_and_reply(
-                            "low_confidence", "offer_person", note=message_masked[:300]
-                        )
-                        state = ConversationState.HANDED_OFF.value
-                    else:
-                        reply = clarification.reply
-                        assistant_intent = "clarify"
-                        state = ConversationState.AWAITING_CLARIFICATION.value
-                        await _set_conversation_state(session_factory, conv_id, state)
-                elif planned:
-                    if not tool_actions_allowed:
-                        planned = []
-                    else:
-                        envelopes = await _execute_planned(
-                            planned,
-                            principal=principal,
-                            conversation_id=conv_id,
-                            turn_id=user_turn_id,
-                            language=reply_language,
-                            turn_deadline=turn_deadline,
-                            trace_id=trace_id,
-                            session_factory=session_factory,
+                except ContextBudgetExceeded:
+                    raise AppError(
+                        ErrorCode.VALIDATION_ERROR, "Your message is too long. Please shorten it."
+                    ) from None
+
+                if not degraded:
+                    planned: list[PlannedToolCall] = []
+                    plan_confidence: float | None = None
+                    plan_choices: list[str] = []
+                    try:
+                        plan = await _complete(
+                            db=db,
                             settings=settings,
+                            principal=principal,
+                            context=context,
+                            schema=AssistantPlan,
+                            trace_id=trace_id,
+                            conversation_id=conv_id,
                         )
-                        _persist_tool_calls(db, [record for _n, _e, record in envelopes])
-                        await db.flush()
-                        tool_summaries = [
-                            ToolCallSummary(name=name, ok=envelope.ok)
-                            for name, envelope, _record in envelopes
-                        ]
-                        failed = [envelope for _n, envelope, _r in envelopes if not envelope.ok]
-                        for _name, envelope, _record in envelopes:
-                            if (
-                                not envelope.ok
-                                and envelope.error.code == ToolErrorCode.CONFIRMATION_REQUIRED
-                                and envelope.error.details
-                            ):
-                                confirmation_id = str(
-                                    envelope.error.details.get("confirmation_id") or ""
-                                )
-                                summary_text = str(envelope.error.details.get("summary_text") or "")
-                                state = ConversationState.AWAITING_CONFIRMATION.value
-                                break
-                        for envelope in failed:
-                            if envelope.ok:
-                                continue
-                            if envelope.error.code == ToolErrorCode.NOT_FOUND:
-                                reply = catalog_message("not_found_offer_person", reply_language)
-                            else:
-                                reply = catalog_message("tool_failed", reply_language)
-                        try:
-                            facts = await _safe_facts(db, envelopes, settings=settings)
-                            final_context = build_context(
-                                language=reply_language,
-                                role=principal.role,
-                                current_message=message_masked,
-                                turns=turns,
-                                summary=summary,
-                                tool_specs=tool_specs,
-                                facts=facts,
+                        if not isinstance(plan, AssistantPlan):
+                            raise llm_gateway.OutputValidationError("assistant plan was not parsed")
+                        reply = plan.reply.strip() or reply
+                        planned = plan.tool_calls[:MAX_TOOL_CALLS]
+                        plan_confidence = plan.intent_confidence
+                        plan_choices = plan.choices
+                    except llm_gateway.LLMError:
+                        planned = []
+
+                    ambiguous = (
+                        plan_confidence is not None
+                        and 0.5 <= plan_confidence <= 0.8
+                        and not planned
+                    )
+                    if ambiguous:
+                        attempts = sum(1 for intent in recent_intents if intent == "clarify")
+                        clarification = edge_cases.build_clarification(
+                            plan_choices, attempts=attempts, language=reply_language
+                        )
+                        if clarification.offer_person:
+                            reply = await escalate_and_reply(
+                                "low_confidence", "offer_person", note=message_masked[:300]
                             )
-                            final = await _complete(
-                                db=db,
-                                settings=settings,
+                            state = ConversationState.HANDED_OFF.value
+                        else:
+                            reply = clarification.reply
+                            assistant_intent = "clarify"
+                            state = ConversationState.AWAITING_CLARIFICATION.value
+                            await _set_conversation_state(session_factory, conv_id, state)
+                    elif planned:
+                        if not tool_actions_allowed:
+                            planned = []
+                        else:
+                            envelopes = await _execute_planned(
+                                planned,
                                 principal=principal,
-                                context=final_context,
-                                schema=AssistantReply,
-                                trace_id=trace_id,
                                 conversation_id=conv_id,
+                                turn_id=user_turn_id,
+                                language=reply_language,
+                                turn_deadline=turn_deadline,
+                                trace_id=trace_id,
+                                session_factory=session_factory,
+                                settings=settings,
                             )
-                            if not isinstance(final, AssistantReply):
-                                raise llm_gateway.OutputValidationError(
-                                    "assistant reply was not parsed"
+                            _persist_tool_calls(db, [record for _n, _e, record in envelopes])
+                            await db.flush()
+                            tool_summaries = [
+                                ToolCallSummary(name=name, ok=envelope.ok)
+                                for name, envelope, _record in envelopes
+                            ]
+                            failed = [envelope for _n, envelope, _r in envelopes if not envelope.ok]
+                            for _name, envelope, _record in envelopes:
+                                if (
+                                    not envelope.ok
+                                    and envelope.error.code == ToolErrorCode.CONFIRMATION_REQUIRED
+                                    and envelope.error.details
+                                ):
+                                    confirmation_id = str(
+                                        envelope.error.details.get("confirmation_id") or ""
+                                    )
+                                    summary_text = str(
+                                        envelope.error.details.get("summary_text") or ""
+                                    )
+                                    state = ConversationState.AWAITING_CONFIRMATION.value
+                                    break
+                            for envelope in failed:
+                                if envelope.ok:
+                                    continue
+                                if envelope.error.code == ToolErrorCode.NOT_FOUND:
+                                    reply = catalog_message(
+                                        "not_found_offer_person", reply_language
+                                    )
+                                else:
+                                    reply = catalog_message("tool_failed", reply_language)
+                            try:
+                                facts = await _safe_facts(db, envelopes, settings=settings)
+                                final_context = build_context(
+                                    language=reply_language,
+                                    role=principal.role,
+                                    current_message=message_masked,
+                                    turns=turns,
+                                    summary=summary,
+                                    tool_specs=tool_specs,
+                                    facts=facts,
                                 )
-                            reply = final.reply.strip() or reply
-                        except (llm_gateway.LLMError, ContextBudgetExceeded):
-                            if not failed:
-                                reply = catalog_message("unavailable", reply_language)
-                else:
-                    assistant_intent = "no_progress"
+                                final = await _complete(
+                                    db=db,
+                                    settings=settings,
+                                    principal=principal,
+                                    context=final_context,
+                                    schema=AssistantReply,
+                                    trace_id=trace_id,
+                                    conversation_id=conv_id,
+                                )
+                                if not isinstance(final, AssistantReply):
+                                    raise llm_gateway.OutputValidationError(
+                                        "assistant reply was not parsed"
+                                    )
+                                reply = final.reply.strip() or reply
+                            except (llm_gateway.LLMError, ContextBudgetExceeded):
+                                if not failed:
+                                    reply = catalog_message("unavailable", reply_language)
+                    else:
+                        assistant_intent = "no_progress"
 
             if unsupported:
                 reply = catalog_message("unsupported_language_note", "en") + "\n" + reply
@@ -852,4 +1023,6 @@ async def run_chat(
         language=reply_language,
         confirmation_id=confirmation_id,
         summary_text=summary_text or None,
+        nav_hint=nav_hint,
+        citations=tuple(citations),
     )

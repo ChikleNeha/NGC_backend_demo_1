@@ -166,6 +166,35 @@ CATALOG: dict[str, dict[str, str]] = {
             "किसी अन्य विषय के लिए कृपया संबंधित कार्यालय से संपर्क करें।"
         ),
     },
+    "ask_file_complaint": {
+        "en": "Do you want to file a complaint?",
+        "mr": "तुम्हाला तक्रार दाखल करायची आहे का?",
+        "hi": "क्या आप शिकायत दर्ज करना चाहते हैं?",
+    },
+    "evidence_insufficient": {
+        "en": (
+            "I do not have enough official information to answer that reliably. "
+            "I will not guess. Would you like me to connect you to a person?"
+        ),
+        "mr": (
+            "त्या प्रश्नाचे विश्वसनीय उत्तर देण्यासाठी माझ्याकडे पुरेशी अधिकृत माहिती नाही. "
+            "मी अंदाज लावणार नाही. तुम्हाला व्यक्तीशी बोलायचे आहे का?"
+        ),
+        "hi": (
+            "उसका भरोसेमंद उत्तर देने के लिए मेरे पास पर्याप्त आधिकारिक जानकारी नहीं है। "
+            "मैं अनुमान नहीं लगाऊँगा। क्या आप किसी व्यक्ति से बात करना चाहेंगे?"
+        ),
+    },
+    "navigation_hint": {
+        "en": "I can take you to that screen.",
+        "mr": "मी तुम्हाला त्या पडद्यावर नेऊ शकतो.",
+        "hi": "मैं आपको उस स्क्रीन पर ले जा सकता हूँ।",
+    },
+    "filing_started": {
+        "en": "Your complaint filing has started. Please share what the problem is.",
+        "mr": "तुमची तक्रार दाखल करण्याची प्रक्रिया सुरू झाली आहे. कृपया समस्या सांगा.",
+        "hi": "आपकी शिकायत दर्ज करने की प्रक्रिया शुरू हो गई है। कृपया समस्या बताएं।",
+    },
 }
 
 
@@ -182,3 +211,13 @@ def catalog_message(key: str, language: str | None) -> str:
         raise KeyError(key)
     resolved = resolve_language(language)
     return entries.get(resolved) or entries["en"]
+
+
+def spoken_text(reply: str) -> str:
+    """Strip markdown and citation markers so the reply can be read aloud by the UI."""
+    import re
+
+    cleaned = re.sub(r"\[[^\]]*\]", "", reply)
+    cleaned = re.sub(r"[*_`#>|]", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip()

@@ -242,8 +242,11 @@ def _structured_filters(
     filed_from: datetime | None,
     filed_to: datetime | None,
     exclude_id: str | None,
+    citizen_id: str | None = None,
 ) -> list[ColumnElement[bool]]:
     filters: list[ColumnElement[bool]] = []
+    if citizen_id is not None:
+        filters.append(Complaint.citizen_id == citizen_id)
     if status:
         filters.append(Complaint.status == status)
     if statuses:
@@ -279,12 +282,13 @@ async def search_complaints(
     filed_from: datetime | None = None,
     filed_to: datetime | None = None,
     exclude_complaint_id: str | None = None,
+    citizen_id: str | None = None,
     limit: int = 20,
     offset: int = 0,
     embed_fn: EmbedFn | None = None,
     query_vector: Sequence[float] | None = None,
 ) -> list[ComplaintHit]:
-    """Find complaints within department scope. Only masked text leaves this function."""
+    """Find complaints within department/citizen scope. Only masked text leaves this function."""
     scope = _scope_filter(department_scope)
     structured = _structured_filters(
         status=status,
@@ -296,6 +300,7 @@ async def search_complaints(
         filed_from=filed_from,
         filed_to=filed_to,
         exclude_id=exclude_complaint_id,
+        citizen_id=citizen_id,
     )
     base = [*scope, *structured]
 

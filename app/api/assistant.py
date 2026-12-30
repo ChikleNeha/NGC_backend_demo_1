@@ -25,12 +25,14 @@ from app.auth.crypto import FieldCipher, new_ulid
 from app.auth.permissions import Permission
 from app.auth.sessions import Principal
 from app.db.models import Conversation, ConversationTurn, ToolCall
-from app.domain.assistant.chat import run_chat
+from app.domain.assistant.chat import FILING_CONFIRMATION_TOOL, run_chat
 from app.domain.assistant.confirmations import (
     args_hash_of,
+    consume_confirmation,
     decide_confirmation,
     list_confirmations,
 )
+from app.domain.assistant.messages import catalog_message, spoken_text
 from app.domain.assistant.tools.registry import (
     ToolContext,
     ToolEnvelope,
@@ -39,6 +41,7 @@ from app.domain.assistant.tools.registry import (
     registry,
 )
 from app.domain.audit import append_event
+from app.domain.intake import start_session
 
 router = APIRouter(prefix="/v1/assistant", tags=["assistant"])
 
@@ -71,6 +74,10 @@ class ChatOut(BaseModel):
     ai_generated: bool = True
     confirmation_id: str | None = None
     summary_text: str | None = None
+    language: str = "en"
+    spoken_text: str | None = None
+    nav_hint: str | None = None
+    citations: list[str] = Field(default_factory=list)
 
 
 class PendingConfirmationOut(BaseModel):
@@ -177,6 +184,10 @@ async def chat(
         ai_generated=True,
         confirmation_id=result.confirmation_id,
         summary_text=result.summary_text,
+        language=result.language,
+        spoken_text=spoken_text(result.reply),
+        nav_hint=result.nav_hint,
+        citations=list(result.citations),
     )
     return await entry.finish(200, out)
 
@@ -314,6 +325,28 @@ async def confirm_pending(
     )
     if args is None or row.args_hash != args_hash_of(args):
         raise AppError(ErrorCode.CONFLICT, "The confirmation does not match this action.")
+    if row.tool_name == FILING_CONFIRMATION_TOOL:
+        language = await _conversation_language(db, row.conversation_id)
+        intake, _token = await start_session(
+            db,
+            language=language,
+            filed_for_other=False,
+            citizen_id=principal.subject_id,
+        )
+        await consume_confirmation(db, row.confirmation_id, now=now)
+        await db.commit()
+        out = ConfirmationResultOut(
+            confirmation_id=row.confirmation_id,
+            tool_name=row.tool_name,
+            status="confirmed",
+            result={
+                "filing": True,
+                "session_id": intake.session_id,
+                "next_route": "new_complaint",
+                "spoken_text": catalog_message("filing_started", language),
+            },
+        )
+        return await entry.finish(200, out)
     specs = registry()
     if not specs.has(row.tool_name):
         raise AppError(ErrorCode.NOT_FOUND)
