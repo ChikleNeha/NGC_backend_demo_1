@@ -60,7 +60,7 @@ class ToyEmbedder:
         return EmbeddingBatch(vectors=tuple(_vector(value) for value in texts), model="toy")
 
 
-def _vector(value: str, dimensions: int = 2048) -> tuple[float, ...]:
+def _vector(value: str, dimensions: int = 1024) -> tuple[float, ...]:
     vector = [0.0] * dimensions
     for token in TOKEN.findall(value.lower()):
         digest = hashlib.sha256(token.encode()).digest()
@@ -71,7 +71,7 @@ def _vector(value: str, dimensions: int = 2048) -> tuple[float, ...]:
 
 
 def _fake_embed(request: Any) -> EmbeddingResponse:
-    dimensions = request.dimensions or 2048
+    dimensions = request.dimensions or 1024
     return EmbeddingResponse(
         vectors=tuple(_vector(value, dimensions) for value in request.texts),
         tokens_in=1,
@@ -100,7 +100,7 @@ def _settings(tmp_path: object) -> Settings:
     return Settings.model_construct(
         env=Environment.LOCAL,
         model_embed="fake",
-        embed_dim=2048,
+        embed_dim=1024,
         knowledge_storage_dir=str(tmp_path),
         llm_provider_order=["fake"],
         session_secret=SecretStr("s" * 40),
@@ -320,6 +320,49 @@ async def test_role_isolation_citizen_sees_own_and_public_staff_sees_department(
     assert "GRV-910003" not in staff_ids
 
 
+@pytest.mark.live_llm
+async def test_live_nim_intent_and_grounded_answer(
+    rag_db: Sessions, tmp_path: object, live_llm_settings: Settings
+) -> None:
+    """Against a real NIM model: intent route and cited RAG answer end to end."""
+    if live_llm_settings.nim_api_key is None:
+        pytest.skip("NIM_API_KEY is not set")
+    if not live_llm_settings.model_fast or not live_llm_settings.model_embed:
+        pytest.skip("MODEL_FAST / MODEL_EMBED are not set")
+    settings = live_llm_settings.model_copy(
+        update={
+            "llm_provider_order": ["nim"],
+            "knowledge_storage_dir": str(tmp_path),
+            "embed_dim": 1024,
+        }
+    )
+    await _add_document(
+        rag_db,
+        settings,
+        title="Water policy",
+        content=(
+            "# Water\n\nWater pipeline leaks are repaired within 7 days. "
+            "Call the water helpline 1916 for urgent leaks."
+        ),
+        filename="water-live.md",
+    )
+    citizen = await _add_citizen(rag_db)
+    async with rag_db() as db:
+        result = await run_chat(
+            db=db,
+            session_factory=rag_db,
+            principal=_principal(citizen),
+            settings=settings,
+            conversation_id=None,
+            message="How long does a water pipeline leak take to repair?",
+            trace_id="trace-live-rag",
+        )
+        await db.rollback()
+    assert result.citations, "grounded answer must cite retrieved evidence"
+    assert "7" in result.reply or "seven" in result.reply.lower(), result.reply
+    assert result.language in ("en", "mr", "hi")
+
+
 def _intent(name: str, target: str | None = None) -> ProviderResponse:
     return ProviderResponse(
         text=json.dumps({"intent": name, "navigation_target": target, "confidence": 0.9})
@@ -465,7 +508,7 @@ async def client(
         update={
             "llm_provider_order": ["fake"],
             "model_embed": "fake",
-            "embed_dim": 2048,
+            "embed_dim": 1024,
             "knowledge_storage_dir": "var/knowledge",
         }
     )

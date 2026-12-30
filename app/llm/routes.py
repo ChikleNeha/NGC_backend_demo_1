@@ -145,6 +145,13 @@ def resolve_model(route: str, provider: str, settings: Settings) -> str:
             raise Unavailable("openrouter does not provide embeddings")
         field_name = _OPENROUTER_MODEL_FIELDS[config.tier]
     elif provider == "ollama":
+        if config.tier == "embedding":
+            embed_value = (
+                settings.ollama_embed_model or settings.model_embed or settings.ollama_model
+            )
+            if not embed_value:
+                raise Unavailable("ollama is missing an embed model id")
+            return str(embed_value)
         field_name = "ollama_model"
     else:
         raise Unavailable(f"unknown provider: {provider}")

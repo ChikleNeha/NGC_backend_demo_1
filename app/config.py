@@ -75,11 +75,13 @@ class Settings(BaseSettings):
 
     # LLM (optional until the provider layer)
     llm_provider_order: CsvList | None = None
+    embed_provider_order: CsvList | None = None
     nim_api_key: SecretStr | None = None
     nim_base_url: str | None = None
     openrouter_api_key: SecretStr | None = None
     ollama_base_url: str | None = None
     ollama_model: str | None = None
+    ollama_embed_model: str | None = None
     model_fast: str | None = None
     model_standard: str | None = None
     model_deep: str | None = None
@@ -158,6 +160,7 @@ class Settings(BaseSettings):
     @field_validator(
         "cors_origins",
         "llm_provider_order",
+        "embed_provider_order",
         "otp_allowed_prefixes",
         mode="before",
     )

@@ -26,7 +26,7 @@ from app.llm.gateway import embed as gateway_embed
 
 logger = structlog.get_logger(__name__)
 
-EMBEDDING_DIM = 2048
+EMBEDDING_DIM = 1024
 EMBED_BATCH_SIZE = 64
 
 
@@ -150,8 +150,8 @@ async def _embed_missing(
             vectors[content_hash] = literal
             await db.execute(
                 text(
-                    "INSERT INTO embedding_cache (content_hash, model, dim, vector) "
-                    "VALUES (:hash, :model, :dim, CAST(:vector AS halfvec(2048))) "
+                    "INSERT INTO embedding_cache (content_hash, model, dim, vector) "  # noqa: S608
+                    f"VALUES (:hash, :model, :dim, CAST(:vector AS halfvec({EMBEDDING_DIM}))) "
                     "ON CONFLICT (content_hash, model, dim) DO NOTHING"
                 ),
                 {
@@ -206,12 +206,12 @@ async def _index_chunks(
             vector = vectors.get(chunk.content_hash)
             await db.execute(
                 text(
-                    "INSERT INTO knowledge_chunks "
+                    "INSERT INTO knowledge_chunks "  # noqa: S608
                     "(chunk_id, document_id, document_version, position, heading_path, text, "
                     " token_count, language, content_hash, embedding, acl, active) "
                     "VALUES (:chunk_id, :document_id, :document_version, :position, "
                     " :heading_path, :text, :token_count, :language, :content_hash, "
-                    " CAST(:embedding AS halfvec(2048)), :acl, true)"
+                    f" CAST(:embedding AS halfvec({EMBEDDING_DIM})), :acl, true)"
                 ),
                 {
                     "chunk_id": f"{document_id}:{chunk.position:06d}",
@@ -353,8 +353,9 @@ async def run_document_pipeline(
                 if content_hash in vectors:
                     await db.execute(
                         text(
-                            "INSERT INTO embedding_cache (content_hash, model, dim, vector) "
-                            "VALUES (:hash, :model, :dim, CAST(:vector AS halfvec(2048))) "
+                            "INSERT INTO embedding_cache (content_hash, model, dim, vector) "  # noqa: S608
+                            "VALUES (:hash, :model, :dim, "
+                            f"CAST(:vector AS halfvec({EMBEDDING_DIM}))) "
                             "ON CONFLICT (content_hash, model, dim) DO NOTHING"
                         ),
                         {
@@ -463,8 +464,9 @@ async def recompute_complaint_embedding(
     vector = vector_literal(_validate_vector(result.vectors[0]))
     await db.execute(
         text(
-            "UPDATE complaints SET embedding = CAST(:vector AS halfvec(2048)), "
-            "embedding_hash = :hash, embedding_model = :model WHERE complaint_id = :complaint_id"
+            f"UPDATE complaints SET embedding = CAST(:vector AS halfvec({EMBEDDING_DIM})), "  # noqa: S608
+            "embedding_hash = :hash, embedding_model = :model WHERE complaint_id = "
+            ":complaint_id"
         ),
         {
             "vector": vector,

@@ -37,10 +37,10 @@ class ToyEmbedder:
         self.calls.append(list(texts))
         vectors: list[tuple[float, ...]] = []
         for value in texts:
-            vector = [0.0] * 2048
+            vector = [0.0] * 1024
             for token in TOKEN.findall(value.lower()):
                 digest = hashlib.sha256(token.encode()).digest()
-                index = int.from_bytes(digest[:4], "big") % 2048
+                index = int.from_bytes(digest[:4], "big") % 1024
                 vector[index] += 1.0
             norm = math.sqrt(sum(item * item for item in vector)) or 1.0
             vectors.append(tuple(item / norm for item in vector))

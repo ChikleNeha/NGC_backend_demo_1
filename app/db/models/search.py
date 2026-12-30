@@ -48,11 +48,11 @@ TSV_EXPR = (
 
 
 class HalfVector(UserDefinedType[str]):
-    """pgvector halfvec(2048). Vectors are written with explicit SQL casts."""
+    """pgvector halfvec(1024). Vectors are written with explicit SQL casts."""
 
     cache_ok = True
 
-    def __init__(self, precision: int = 2048) -> None:
+    def __init__(self, precision: int = 1024) -> None:
         super().__init__()
         self.precision = precision
 
@@ -204,4 +204,4 @@ class CategoryAlias(Base):
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
 
 
-EMBEDDING_DIM = 2048
+EMBEDDING_DIM = 1024

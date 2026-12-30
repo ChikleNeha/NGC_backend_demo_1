@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import Category, Complaint
 from app.db.models.search import HalfVector
 from app.domain.search.parsing import detect_language
-from app.domain.search.pipeline import EmbedFn, default_embedder, vector_literal
+from app.domain.search.pipeline import EMBEDDING_DIM, EmbedFn, default_embedder, vector_literal
 
 logger = structlog.get_logger(__name__)
 
@@ -155,7 +155,7 @@ async def search_knowledge(
                 "SELECT c.chunk_id FROM knowledge_chunks c "  # noqa: S608
                 "JOIN knowledge_documents d ON d.id = c.document_id "
                 f"WHERE {where_sql} AND c.embedding IS NOT NULL "
-                "ORDER BY c.embedding <=> CAST(:query_vector AS halfvec(2048)) "
+                f"ORDER BY c.embedding <=> CAST(:query_vector AS halfvec({EMBEDDING_DIM})) "
                 f"LIMIT {CANDIDATE_LIMIT}"
             ),
             params_dense,

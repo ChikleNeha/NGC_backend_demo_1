@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import Settings
 from app.domain.assistant.context_builder import EvidenceChunk
 from app.domain.assistant.messages import spoken_text
-from app.domain.search.pipeline import EmbeddingBatch, EmbedFn
+from app.domain.search.pipeline import EMBEDDING_DIM, EmbeddingBatch, EmbedFn
 from app.domain.search.retrieval import KnowledgeHit, search_complaints, search_knowledge
 from app.llm.gateway import embed as gateway_embed
 
@@ -82,9 +82,9 @@ def _embed_for(db: AsyncSession, principal: Any, settings: Settings) -> EmbedFn:
             db=db,
             settings=settings,
         )
-        if any(len(vector) != 2048 for vector in result.vectors):
+        if any(len(vector) != EMBEDDING_DIM for vector in result.vectors):
             # The default fake provider is 16-dimensional; fall back to lexical search.
-            raise ValueError("embedding dimension is not 2048")
+            raise ValueError(f"embedding dimension is not {EMBEDDING_DIM}")
         return EmbeddingBatch(vectors=result.vectors, model=result.model)
 
     return embed

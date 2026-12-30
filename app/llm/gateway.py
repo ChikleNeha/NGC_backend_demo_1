@@ -558,7 +558,12 @@ async def embed(
         await degraded.record("budget_essential", route)
         _logger.warning("llm.degraded", route=route, reason="budget_essential")
         raise error
-    provider_name = _select_provider(active, provider_order)
+    if provider_order is not None:
+        provider_name = _select_provider(active, provider_order)
+    elif active.embed_provider_order:
+        provider_name = active.embed_provider_order[0]
+    else:
+        provider_name = _select_provider(active, None)
     model = resolve_model(route, provider_name, active)
     provider = build_provider(provider_name, active, model=model)
     request = EmbeddingRequest(
