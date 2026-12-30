@@ -103,8 +103,10 @@ def create_sms_sender(settings: Settings) -> SmsSender:
 def create_email_sender(settings: Settings) -> SmtpEmailSender:
     if settings.smtp_url is None:
         raise ValueError("SMTP_URL is required")
+    if not settings.smtp_from_email:
+        raise ValueError("SMTP_FROM_EMAIL is required")
     return SmtpEmailSender(
         settings.smtp_url.get_secret_value(),
-        f"no-reply@{settings.staff_email_domains[0]}",
+        settings.smtp_from_email,
         require_tls=settings.env is not Environment.LOCAL,
     )

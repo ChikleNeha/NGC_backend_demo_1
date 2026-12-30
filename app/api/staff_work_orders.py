@@ -1,159 +1,270 @@
 """Staff work order and task management API (Extension E8 / addendum A6).
 
-6 new endpoints:
-1. GET   /v1/staff/complaints/{complaint_id}/tasks
-2. POST  /v1/staff/complaints/{complaint_id}/tasks
-3. POST  /v1/staff/tasks/{task_id}/progress
-4. POST  /v1/staff/tasks/{task_id}/transfer
-5. POST  /v1/staff/complaints/{complaint_id}/tasks  (create manual task)
-6. POST  /v1/staff/tasks/{task_id}/progress
-   POST  /v1/staff/tasks/{task_id}/transfer
+Endpoints:
+- GET  /v1/staff/complaints/{complaint_id}/tasks
+- POST /v1/staff/complaints/{complaint_id}/tasks
+- POST /v1/staff/tasks/{task_id}/progress
+- POST /v1/staff/tasks/{task_id}/transfer
+
+Only officers and admins may use these endpoints. Officers are limited to their own
+departments and to tasks they own; unrelated departments get 404.
 """
 
-from collections.abc import AsyncIterator
-from datetime import UTC, datetime
-from typing import Annotated, Any
-from uuid import uuid4
+from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends
+from pydantic import ConfigDict, Field, StringConstraints
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import TaskDependency
-from app.db.session import create_session_factory
+from app.api.auth import Body, no_store
+from app.api.deps import Auth, CurrentPrincipal
+from app.api.errors import AppError, ErrorCode
+from app.api.staff_complaints import get_db
+from app.auth.crypto import new_ulid
+from app.auth.sessions import Principal
+from app.db.models import Complaint, WorkOrder
 from app.domain.work_orders import (
-    create_work_order,
+    TaskNotFoundError,
+    TaskStateError,
+    TaskValidationError,
+    create_manual_task,
+    find_task,
     list_tasks_for_complaint,
-    schedule_task_transfer,
+    task_view_for,
+    transfer_task,
+    transfer_view,
     update_task_progress,
 )
 
-router = APIRouter(prefix="/v1/staff", tags=["staff-work-orders"])
+router = APIRouter(prefix="/v1/staff", tags=["staff-work-orders"], dependencies=[Depends(no_store)])
+
+Db = Annotated[AsyncSession, Depends(get_db)]
 
 
-async def get_db_request(request: Request) -> AsyncIterator[AsyncSession]:
-    async with create_session_factory(request.app.state.engine)() as db:
-        yield db
+async def task_actor(principal: CurrentPrincipal) -> Principal:
+    """Tasks are for officers and admins only; the service role is not a user."""
+    if principal.role not in ("officer", "admin"):
+        raise AppError(ErrorCode.FORBIDDEN)
+    return principal
 
 
-Db = Annotated[AsyncSession, Depends(get_db_request)]
+TaskActor = Annotated[Principal, Depends(task_actor)]
+
+
+class TaskCreateIn(Body):
+    model_config = ConfigDict(extra="forbid")
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    department_id: str = Field(min_length=1, max_length=128)
+    owner_staff_id: str | None = Field(default=None, max_length=128)
+    due_at: datetime | None = None
+    depends_on_task_ids: list[str] | None = None
+
+
+class TaskProgressIn(Body):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["in_progress", "done"] | None = None
+    note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] | None = None
+
+
+class TaskTransferIn(Body):
+    model_config = ConfigDict(extra="forbid")
+    to_department_id: str = Field(min_length=1, max_length=128)
+    to_staff_id: str | None = Field(default=None, max_length=128)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
+
+
+async def _load_complaint(db: AsyncSession, identifier: str) -> Complaint:
+    complaint = await db.scalar(
+        select(Complaint).where(
+            or_(Complaint.complaint_id == identifier, Complaint.public_id == identifier)
+        )
+    )
+    if complaint is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    return complaint
+
+
+async def _can_access_complaint(
+    db: AsyncSession, complaint: Complaint, principal: Principal
+) -> bool:
+    if principal.role == "admin":
+        return True
+    if complaint.department_id is not None and complaint.department_id in principal.department_ids:
+        return True
+    # A task-assigned officer may see the complaint and its tasks.
+    owner_task = await db.scalar(
+        select(WorkOrder.id)
+        .where(
+            WorkOrder.complaint_id == complaint.complaint_id,
+            WorkOrder.assignee_staff_id == principal.subject_id,
+        )
+        .limit(1)
+    )
+    return owner_task is not None
+
+
+async def _complaint_for_actor(
+    db: AsyncSession, identifier: str, principal: Principal
+) -> Complaint:
+    complaint = await _load_complaint(db, identifier)
+    if not await _can_access_complaint(db, complaint, principal):
+        raise AppError(ErrorCode.NOT_FOUND)
+    return complaint
+
+
+async def _task_for_actor(db: AsyncSession, task_id: str, principal: Principal) -> WorkOrder:
+    wo = await find_task(db, task_id)
+    if wo is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    if principal.role == "admin":
+        return wo
+    if wo.assignee_staff_id == principal.subject_id:
+        return wo
+    if wo.department_id in principal.department_ids:
+        return wo
+    # Unrelated departments cannot probe task ids.
+    raise AppError(ErrorCode.NOT_FOUND)
+
+
+def _validation(exc: TaskValidationError) -> AppError:
+    return AppError(ErrorCode.VALIDATION_ERROR, str(exc))
 
 
 @router.get("/complaints/{complaint_id}/tasks", response_model=list[dict[str, Any]])
 async def list_complaint_tasks(
     complaint_id: str,
+    principal: TaskActor,
     db: Db,
 ) -> list[dict[str, Any]]:
-    """List tasks with dependencies, status, owner, due date for a complaint."""
-    return await list_tasks_for_complaint(db, complaint_id=complaint_id)
+    """List tasks with dependencies, status, owner, due date and blockers."""
+    complaint = await _complaint_for_actor(db, complaint_id, principal)
+    if complaint.complaint_id is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    return await list_tasks_for_complaint(db, complaint_id=complaint.complaint_id)
 
 
 @router.post("/complaints/{complaint_id}/tasks", response_model=dict[str, Any])
-async def create_manual_task(
+async def create_complaint_task(
     complaint_id: str,
-    *,
-    title: str,
-    department_id: str,
-    owner_staff_id: str | None = None,
-    due_at: str | None = None,
-    depends_on_task_ids: list[str] | None = None,
+    body: TaskCreateIn,
+    principal: TaskActor,
     db: Db,
 ) -> dict[str, Any]:
-    """Create a manual task for a complaint."""
-    # Parse due_at if provided
-    due_at_dt = None
-    if due_at:
-        try:
-            due_at_dt = datetime.fromisoformat(due_at)
-            if due_at_dt.tzinfo is None:
-                due_at_dt = due_at_dt.replace(tzinfo=UTC)
-        except (ValueError, TypeError):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid due_at format, expected ISO 8601",
-            ) from None
-
-    wo = await create_work_order(
-        db,
-        title=title,
-        task_key=f"task-{uuid4().hex[:12]}",
-        due_at=due_at_dt,
-        is_required=True,
-        complaint_id=complaint_id,
-        department_id=department_id,
-        assignee_staff_id=owner_staff_id,
-        status="open",
-    )
-
-    # Set up dependencies if provided
-    if depends_on_task_ids:
-        for dep_id in depends_on_task_ids:
-            dep = TaskDependency(
-                task_id=wo.task_key,
-                depends_on_task_id=dep_id,
-            )
-            db.add(dep)
-
-    await db.flush()
-    return {
-        "task_key": wo.task_key,
-        "title": wo.title,
-        "status": wo.status,
-        "due_at": wo.due_at,
-        "is_required": wo.is_required,
-    }
+    """Create one manual task for a complaint with validated dependencies."""
+    complaint = await _complaint_for_actor(db, complaint_id, principal)
+    if principal.role == "officer" and body.department_id not in principal.department_ids:
+        raise AppError(ErrorCode.FORBIDDEN)
+    due_at = body.due_at
+    if due_at is not None and due_at.tzinfo is None:
+        due_at = due_at.replace(tzinfo=UTC)
+    try:
+        wo = await create_manual_task(
+            db,
+            complaint=complaint,
+            title=body.title,
+            department_id=body.department_id,
+            owner_staff_id=body.owner_staff_id,
+            due_at=due_at,
+            depends_on_task_ids=body.depends_on_task_ids,
+            task_key=f"manual-{new_ulid()}",
+            is_required=True,
+            actor_type=principal.role,
+            actor_id=principal.subject_id,
+        )
+    except TaskValidationError as exc:
+        raise _validation(exc) from None
+    await db.commit()
+    return await task_view_for(db, wo)
 
 
 @router.post("/tasks/{task_id}/progress", response_model=dict[str, Any])
-async def task_progress(
+async def update_progress(
     task_id: str,
-    *,
-    status: str | None = None,
-    note: str | None = None,
+    body: TaskProgressIn,
+    auth: Auth,
+    principal: TaskActor,
     db: Db,
 ) -> dict[str, Any]:
-    """Update a task's progress status and recompute dependants."""
-    wo = await update_task_progress(db, task_key=task_id, status=status, note=note)
-    return {
-        "task_key": wo.task_key,
-        "status": wo.status,
-        "last_progress_at": wo.last_progress_at,
-    }
+    """Update status/note; the note is masked and hashed, never stored raw."""
+    wo = await _task_for_actor(db, task_id, principal)
+    try:
+        updated = await update_task_progress(
+            db,
+            task_id=wo.id,
+            status=body.status,
+            note=body.note,
+            actor_type=principal.role,
+            actor_id=principal.subject_id,
+            phone_pepper=auth.settings.phone_pepper,
+        )
+    except TaskValidationError as exc:
+        raise _validation(exc) from None
+    except TaskNotFoundError:
+        raise AppError(ErrorCode.NOT_FOUND) from None
+    except TaskStateError as exc:
+        raise AppError(ErrorCode.CONFLICT, str(exc)) from None
+    await db.commit()
+    return await task_view_for(db, updated)
 
 
 @router.post("/tasks/{task_id}/transfer", response_model=dict[str, Any])
-async def task_transfer(
+async def transfer(
     task_id: str,
-    *,
-    to_department_id: str,
-    to_staff_id: str | None = None,
-    reason: str | None = None,
+    body: TaskTransferIn,
+    auth: Auth,
+    principal: TaskActor,
     db: Db,
 ) -> dict[str, Any]:
-    """Transfer a task to another department/staff.
-
-    Returns 409 task_loop_blocked when loop rule fires.
-    """
-    transferred = await schedule_task_transfer(
-        db,
-        task_key=task_id,
-        to_department_id=to_department_id,
-        to_staff_id=to_staff_id,
-        reason=reason,
-    )
-    if transferred is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="task_loop_blocked: transfer would create a seniority loop",
+    """Transfer a task; the A6 loop rule blocks A->B->A without progress."""
+    wo = await _task_for_actor(db, task_id, principal)
+    try:
+        outcome = await transfer_task(
+            db,
+            task_id=wo.id,
+            to_department_id=body.to_department_id,
+            to_staff_id=body.to_staff_id,
+            reason=body.reason,
+            actor_type=principal.role,
+            actor_id=principal.subject_id,
+            phone_pepper=auth.settings.phone_pepper,
         )
+    except TaskValidationError as exc:
+        raise _validation(exc) from None
+    except TaskNotFoundError:
+        raise AppError(ErrorCode.NOT_FOUND) from None
+    except TaskStateError as exc:
+        raise AppError(ErrorCode.CONFLICT, str(exc)) from None
+
+    if outcome.blocked:
+        # The blocked attempt and the senior owner change must persist before the 409.
+        await db.commit()
+        owner = outcome.senior_owner_staff_id or outcome.task.assignee_staff_id
+        detail = "task_loop_blocked"
+        if owner:
+            detail = f"task_loop_blocked: owner_staff_id={owner}"
+        raise AppError(
+            ErrorCode.CONFLICT,
+            detail,
+            extra={
+                "subcode": "task_loop_blocked",
+                "loop_blocked": True,
+                "task_id": outcome.task.id,
+                "owner_staff_id": owner,
+                "senior_owner_staff_id": outcome.senior_owner_staff_id,
+                "transfer_id": outcome.transfer.transfer_id,
+                "outcome": outcome.transfer.outcome,
+            },
+        )
+
+    await db.commit()
+    view = await task_view_for(db, outcome.task)
     return {
-        "transfer_id": transferred.transfer_id,
-        "task_id": transferred.task_id,
-        "from_dept": transferred.from_dept,
-        "to_dept": transferred.to_department_id,
-        "from_staff": transferred.from_staff,
-        "to_staff": transferred.to_staff_id,
-        "outcome": transferred.outcome,
-        "reason_hash": transferred.reason_hash,
-        "progress_since_last": transferred.progress_since_last,
-        "created_at": transferred.created_at,
+        **view,
+        "transfer_id": outcome.transfer.transfer_id,
+        "outcome": outcome.transfer.outcome,
+        "transfer": transfer_view(outcome.transfer),
     }

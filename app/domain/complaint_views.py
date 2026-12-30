@@ -24,6 +24,7 @@ from app.db.models import (
     Department,
     EscalationEvent,
     Promise,
+    WorkOrder,
 )
 from app.domain.state_machine import Status
 
@@ -198,6 +199,11 @@ def is_sealed(complaint: Complaint) -> bool:
     return bool(complaint.sensitive or complaint.identity_hidden)
 
 
+def sealed_evidence_verdict() -> str:
+    """Verdict for sealed/identity-hidden cases: no model call is made."""
+    return "INSUFFICIENT_EVIDENCE"
+
+
 def category_label(category: Category | None, *, sealed: bool, language: str) -> str | None:
     if category is None:
         return None
@@ -314,11 +320,22 @@ async def list_own_complaints(
     return items, next_cursor
 
 
-def _can_read(complaint: Complaint, principal: Principal) -> bool:
+async def _can_read(db: AsyncSession, complaint: Complaint, principal: Principal) -> bool:
     if principal.role == "admin":
         return True
     if principal.role == "officer":
-        return complaint.department_id in principal.department_ids
+        if complaint.department_id in principal.department_ids:
+            return True
+        # A task-assigned officer may read the complaint masked, even out of department.
+        has_task = await db.scalar(
+            select(WorkOrder.id)
+            .where(
+                WorkOrder.complaint_id == complaint.complaint_id,
+                WorkOrder.assignee_staff_id == principal.subject_id,
+            )
+            .limit(1)
+        )
+        return has_task is not None
     if principal.role == "citizen":
         return complaint.citizen_id == principal.subject_id
     return False
@@ -344,7 +361,7 @@ async def complaint_detail_for_actor(
     if row is None:
         return None
     complaint, category, department = row
-    if not _can_read(complaint, principal):
+    if not await _can_read(db, complaint, principal):
         return None
     if not allow_staff and principal.role != "citizen":
         return None

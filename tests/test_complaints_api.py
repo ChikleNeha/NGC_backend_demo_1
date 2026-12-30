@@ -861,6 +861,7 @@ async def test_main_wires_complaints_routes(auth_settings: Settings) -> None:
             "cors_origins": ["https://app.civic.test"],
             "sms_adapter": "noop",
             "smtp_url": SecretStr("smtp://127.0.0.1:1"),
+            "smtp_from_email": "no-reply@civic.test",
         }
     )
     paths = create_app(settings).openapi()["paths"]

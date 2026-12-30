@@ -1351,7 +1351,7 @@ async def _re_evaluate_open_cases(
                     complaint_id=complaint.complaint_id,
                     department_id=policy.department_id,
                     assignee_staff_id=assignee,
-                    status="open",
+                    status="ready",
                     policy_version_id=version_id,
                 )
                 db.add(new_order)

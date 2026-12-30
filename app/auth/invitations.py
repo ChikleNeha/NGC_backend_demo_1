@@ -62,7 +62,6 @@ class InvitationService:
         self, inviter_id: str, email: str, role: str, department_id: str | None
     ) -> CreatedInvitation:
         email = email.strip().lower()
-        self._check_domain(email)
         if role == "officer" and not department_id:
             raise AppError(ErrorCode.VALIDATION_ERROR, "An officer needs a department.")
         hashed = email_hash(self._settings.phone_pepper, email)
@@ -145,7 +144,6 @@ class InvitationService:
             if invite is None:
                 raise AppError(ErrorCode.UNAUTHENTICATED, INVALID)
             email = self._cipher.decrypt(invite.email_key_id, invite.email_enc, _context(invite.id))
-            self._check_domain(email)  # the allowlist may have changed since the invite
             if await db.scalar(
                 select(StaffUser.staff_id).where(StaffUser.email_hash == invite.email_hash)
             ):
@@ -196,11 +194,6 @@ class InvitationService:
         )
         if pending:
             raise AppError(ErrorCode.CONFLICT, "An admin invitation is already pending.")
-
-    def _check_domain(self, email: str) -> None:
-        allowed = [d.lower() for d in self._settings.staff_email_domains]
-        if email.rpartition("@")[2] not in allowed:
-            raise AppError(ErrorCode.VALIDATION_ERROR, "This email domain is not allowed.")
 
     async def _deliver(self, email: str, token: str) -> None:
         try:

@@ -21,12 +21,12 @@ from app.config import Environment, Settings
 from app.db.models import (
     Category,
     Complaint,
+    Department,
     EscalationAssignment,
     IngestJob,
     PolicyDepartment,
     StaffDepartment,
     StaffUser,
-    TaskDependency,
     WorkOrder,
 )
 from app.domain.ingest import SYNTHETIC_ORIGIN, IngestKind, ingest_csv
@@ -34,7 +34,11 @@ from app.domain.masking import mask_text
 from app.domain.policy import apply_snapshot, parse_snapshot
 from app.domain.promises import create_promises
 from app.domain.state_machine import Status
-from app.domain.work_orders import create_work_order
+from app.domain.work_orders import (
+    create_tasks_for_complaint,
+    transfer_task,
+    update_task_progress,
+)
 
 DEMO_PREFIX = "DEMO-"
 BURST_SIZES = (4, 4, 3)
@@ -570,6 +574,129 @@ async def _seed_policy_v1(
     return result.policy_version_id
 
 
+async def _seed_burst_pipe_demo(
+    db: AsyncSession,
+    cipher: FieldCipher,
+    categories: list[Category],
+    places: list[tuple[str, str]],
+    moment: datetime,
+    policy_version_id: str,
+) -> None:
+    """Seed two C003 burst-pipe cases showing parallel, blocked and unblocked tasks.
+
+    The full demo dataset has C003 with the seeded task templates. Smaller test datasets
+    (TD-C1/TD-C2) have no C003 and therefore no extra complaints.
+    """
+    category = next((item for item in categories if item.category_id == "C003"), None)
+    if category is None:
+        return
+    taluka, locality = places[0]
+
+    cases = (
+        (f"{DEMO_PREFIX}BURST-PIPE-001", 8, "blocked"),
+        (f"{DEMO_PREFIX}BURST-PIPE-002", 6, "unblocked"),
+    )
+    for complaint_id, hours_ago, mode in cases:
+        existing_tasks = int(
+            await db.scalar(
+                select(func.count())
+                .select_from(WorkOrder)
+                .where(WorkOrder.complaint_id == complaint_id)
+            )
+            or 0
+        )
+        await _put_demo_case(
+            db,
+            cipher,
+            complaint_id=complaint_id,
+            language="en",
+            complaint_text=(
+                "Demo burst pipe: water is flooding the lane and the road surface is"
+                f" breaking in {locality}, {taluka}. Several households report the same leak."
+            ),
+            category=category,
+            taluka=taluka,
+            locality=locality,
+            status=Status.IN_PROGRESS,
+            filed_at=moment - timedelta(hours=hours_ago),
+            policy_version_id=policy_version_id,
+        )
+        complaint = await db.get(Complaint, complaint_id)
+        if complaint is None or existing_tasks:
+            continue
+        created = await create_tasks_for_complaint(
+            db,
+            complaint,
+            actor_type="system",
+            actor_id="demo:seed",
+        )
+        if not created:
+            continue
+        tasks = {
+            task.task_key: task
+            for task in await db.scalars(
+                select(WorkOrder).where(WorkOrder.complaint_id == complaint_id)
+            )
+        }
+        pipe = tasks.get("repair_pipe")
+        light = tasks.get("inspect_light")
+        if mode == "unblocked":
+            if pipe is not None and pipe.status == "ready":
+                await update_task_progress(
+                    db,
+                    task_id=pipe.id,
+                    status="done",
+                    actor_type="system",
+                    actor_id="demo:seed",
+                )
+            if light is not None and light.status == "ready":
+                await update_task_progress(
+                    db,
+                    task_id=light.id,
+                    status="in_progress",
+                    actor_type="system",
+                    actor_id="demo:seed",
+                )
+            continue
+        if pipe is None:
+            continue
+        # Show the hand-off loop stop: move the task out and try to send it straight back
+        # without progress. The blocked attempt assigns the responsible senior officer.
+        original_department = pipe.department_id
+        target_department = await db.scalar(
+            select(EscalationAssignment.department_id)
+            .where(
+                EscalationAssignment.department_id != original_department,
+                EscalationAssignment.level == 2,
+            )
+            .order_by(EscalationAssignment.department_id)
+            .limit(1)
+        )
+        if target_department is None:
+            target_department = await db.scalar(
+                select(Department.department_id)
+                .where(Department.department_id != original_department)
+                .order_by(Department.department_id)
+                .limit(1)
+            )
+        if target_department is None:
+            continue
+        await transfer_task(
+            db,
+            task_id=pipe.id,
+            to_department_id=target_department,
+            actor_type="system",
+            actor_id="demo:seed",
+        )
+        await transfer_task(
+            db,
+            task_id=pipe.id,
+            to_department_id=original_department,
+            actor_type="system",
+            actor_id="demo:seed",
+        )
+
+
 async def seed_demo(
     db: AsyncSession,
     *,
@@ -612,52 +739,14 @@ async def seed_demo(
     )
     await db.flush()
 
-    # Seed demo work orders tied to departments that are actually loaded
-    # (the dataset in use may not be the full production directory).
-    loaded_departments = sorted(
-        {c.responsible_department_id for c in categories if c.responsible_department_id}
+    await _seed_burst_pipe_demo(
+        db,
+        cipher,
+        categories,
+        places,
+        moment,
+        policy_version_id,
     )
-    if loaded_departments:
-        first = loaded_departments[0]
-        last = loaded_departments[-1]
-        for key, department_id in (
-            ("repair_pipe", last),
-            ("inspect_light", first),
-            ("repair_road", first),
-        ):
-            if await db.scalar(select(WorkOrder.id).where(WorkOrder.task_key == key)) is not None:
-                continue
-            await create_work_order(
-                db,
-                title=key,
-                task_key=key,
-                due_at=None,
-                is_required=True,
-                complaint_id=None,
-                department_id=department_id,
-                assignee_staff_id=None,
-                policy_version_id=None,
-                status="open",
-            )
-    else:
-        await db.flush()
-
-    # Set up task dependency: repair_road depends on repair_pipe
-    if (
-        await db.scalar(
-            select(TaskDependency.task_id).where(
-                TaskDependency.task_id == "repair_road",
-                TaskDependency.depends_on_task_id == "repair_pipe",
-            )
-        )
-        is None
-    ):
-        await db.execute(
-            TaskDependency.__table__.insert().values(
-                task_id="repair_road",
-                depends_on_task_id="repair_pipe",
-            )
-        )
     await db.flush()
 
     return SeedReport(
@@ -695,7 +784,8 @@ async def reset_demo(
     await db.execute(
         text(
             "TRUNCATE TABLE complaints, complaint_events, promises, historical_details,"
-            " review_items, feedback, work_orders, notifications, outbox,"
+            " review_items, feedback, work_orders, task_dependencies, task_transfers,"
+            " notifications, outbox,"
             " intake_sessions, ingest_jobs, idempotency_keys,"
             " policy_versions, information_requests, field_answers,"
             " escalation_events, escalation_assignments, automation_triggers CASCADE"

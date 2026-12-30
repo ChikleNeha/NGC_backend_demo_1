@@ -39,7 +39,6 @@ def migrated_url() -> Iterator[str]:
                 "PHONE_PEPPER": "test",
                 "INTERNAL_TOKEN_SECRET": "test",
                 "FIELD_ENCRYPTION_KEYS": FIELD_KEYS,
-                "STAFF_EMAIL_DOMAINS": "civic.test",
             }
             for name, value in values.items():
                 patch.setenv(name, value)
@@ -75,7 +74,6 @@ def auth_settings() -> Settings:
         otp_hmac_secret=SecretStr("o" * 40),
         phone_pepper=SecretStr("p" * 40),
         field_encryption_keys=SecretStr(FIELD_KEYS),
-        staff_email_domains=["civic.test"],
     )
 
 

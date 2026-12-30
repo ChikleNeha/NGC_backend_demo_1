@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Computed,
     DateTime,
     Float,
     ForeignKey,
@@ -20,10 +21,11 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+from app.db.models.search import HalfVector
 from app.domain.state_machine import Status
 
 TIMESTAMP = DateTime(timezone=True)
@@ -74,6 +76,20 @@ class Complaint(Base):
         Index("ix_complaints_status_department", "status", "department_id"),
         Index("ix_complaints_place", "taluka", "locality", "filed_at"),
         Index("ix_complaints_sla_open", "sla_due_at", postgresql_where=OPEN_COMPLAINT),
+        Index(
+            "ix_complaints_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "halfvec_cosine_ops"},
+            postgresql_with={"m": 16, "ef_construction": 64},
+        ),
+        Index("ix_complaints_tsv_gin", "tsv", postgresql_using="gin"),
+        Index(
+            "ix_complaints_text_masked_trgm",
+            "text_masked",
+            postgresql_using="gin",
+            postgresql_ops={"text_masked": "gin_trgm_ops"},
+        ),
     )
 
     complaint_id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -120,6 +136,18 @@ class Complaint(Base):
     escalation_level: Mapped[int] = mapped_column(SmallInteger, server_default=text("0"))
     escalation_due_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     human_intervention_required: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # Search/index columns (spec 11.1). Embedding is of masked text only.
+    embedding: Mapped[str | None] = mapped_column(HalfVector(), nullable=True)
+    embedding_hash: Mapped[str | None] = mapped_column(Text)
+    embedding_model: Mapped[str | None] = mapped_column(Text)
+    tsv: Mapped[Any] = mapped_column(
+        TSVECTOR,
+        Computed(
+            "to_tsvector(CASE WHEN language = 'en' THEN 'english'::regconfig"
+            " ELSE 'simple'::regconfig END, coalesce(text_masked, ''))",
+            persisted=True,
+        ),
+    )
 
 
 class ComplaintEvent(Base):
@@ -226,10 +254,11 @@ class Feedback(Base):
 class WorkOrder(Base):
     __tablename__ = "work_orders"
     __table_args__ = (
-        UniqueConstraint(
-            "complaint_id", "policy_version_id", name="uq_work_orders_complaint_policy"
+        CheckConstraint(
+            "status IN ('blocked','ready','in_progress','done','cancelled','superseded')",
+            name="ck_work_orders_status",
         ),
-        UniqueConstraint("task_key", name="uq_work_orders_task_key"),
+        UniqueConstraint("complaint_id", "task_key", name="uq_work_orders_complaint_task_key"),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -248,7 +277,7 @@ class WorkOrder(Base):
     assignee_staff_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("staff_users.staff_id"), index=True
     )
-    status: Mapped[str] = mapped_column(Text, server_default="open")
+    status: Mapped[str] = mapped_column(Text, server_default=text("'ready'"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     policy_version_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("policy_versions.policy_version_id"), index=True

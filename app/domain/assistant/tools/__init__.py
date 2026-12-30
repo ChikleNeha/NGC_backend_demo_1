@@ -2,6 +2,7 @@
 
 from app.domain.assistant.tools import (
     read_tools,  # noqa: F401  (registers the read tools)
+    staff_tools,  # noqa: F401  (registers the staff tools)
     write_tools,  # noqa: F401  (registers the write tools)
 )
 from app.domain.assistant.tools.registry import (

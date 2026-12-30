@@ -1005,7 +1005,7 @@ async def _make_complaint(
                 id=new_ulid(),
                 complaint_id=complaint_id,
                 department_id=department_id,
-                status="open",
+                status="ready",
                 policy_version_id=policy_version_id,
             )
         )
@@ -1129,7 +1129,7 @@ async def test_v2_activation_on_open_c001_case_and_replay(
     old_order = next(o for o in orders if o.id == old_order_id)
     new_order = next(o for o in orders if o.id != old_order_id)
     assert old_order.status == "superseded"
-    assert new_order.status == "open"
+    assert new_order.status == "ready"
     assert new_order.department_id == "D021"
     assert new_order.policy_version_id == v2.policy_version_id
 
@@ -1228,7 +1228,7 @@ async def test_department_unchanged_has_no_duplicate_work_order(db: AsyncSession
     orders = await _work_orders(db, complaint.complaint_id)
     assert len(orders) == 1
     assert orders[0].id == order.id
-    assert orders[0].status == "open"
+    assert orders[0].status == "ready"
     assert orders[0].policy_version_id == v1.policy_version_id
 
 

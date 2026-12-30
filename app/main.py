@@ -11,6 +11,7 @@ from app.api import (
     admin_escalation,
     admin_ingest,
     admin_invitations,
+    admin_knowledge,
     admin_policy,
     admin_staff,
     assistant,
@@ -19,8 +20,11 @@ from app.api import (
     health,
     idempotency,
     intake,
+    knowledge,
     reference,
+    staff_assistant,
     staff_complaints,
+    staff_search,
     staff_work_orders,
 )
 from app.api.deps import CSRF_HEADER, DEVICE_HEADER, AuthServices
@@ -106,11 +110,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(staff_work_orders.router)
     app.include_router(admin_staff.router)
     app.include_router(admin_ingest.router)
+    app.include_router(admin_knowledge.router)
     app.include_router(admin_policy.router)
     app.include_router(admin_demo.router)
     app.include_router(admin_escalation.router)
     app.include_router(intake.router)
     app.include_router(reference.router)
     app.include_router(complaints.router)
+    app.include_router(knowledge.router)
+    app.include_router(staff_search.router)
     app.include_router(assistant.router)
+    app.include_router(staff_assistant.router)
     return app

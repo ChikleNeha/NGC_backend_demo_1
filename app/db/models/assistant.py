@@ -96,6 +96,32 @@ class PendingConfirmation(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
 
 
+class AiOutput(Base):
+    __tablename__ = "ai_outputs"
+    __table_args__ = (
+        CheckConstraint("kind IN ('case_summary','draft_reply')", name="ck_ai_outputs_kind"),
+        CheckConstraint("ai_label IN ('ai_generated','ai_draft')", name="ck_ai_outputs_ai_label"),
+        Index("ix_ai_outputs_complaint", "complaint_id", "created_at"),
+    )
+
+    output_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    complaint_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("complaints.complaint_id", ondelete="CASCADE")
+    )
+    tool_name: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    language: Mapped[str] = mapped_column(Text)
+    # Masked text only.
+    text_masked: Mapped[str] = mapped_column(Text)
+    ai_label: Mapped[str] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
+    source_ids: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    created_by: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("staff_users.staff_id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+
+
 class ToolCall(Base):
     __tablename__ = "tool_calls"
     __table_args__ = (

@@ -6,6 +6,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import InterfaceError, OperationalError
 from starlette.exceptions import HTTPException
 
 from app.observability.trace import TRACE_HEADER, new_trace_id
@@ -19,6 +20,7 @@ class ErrorCode(StrEnum):
     FORBIDDEN = "FORBIDDEN"
     NOT_FOUND = "NOT_FOUND"
     CONFLICT = "CONFLICT"
+    BAD_REQUEST = "BAD_REQUEST"
     VALIDATION_ERROR = "VALIDATION_ERROR"
     RATE_LIMITED = "RATE_LIMITED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
@@ -31,12 +33,14 @@ ERRORS: dict[ErrorCode, tuple[int, str]] = {
     ErrorCode.FORBIDDEN: (403, "You are not allowed to do this."),
     ErrorCode.NOT_FOUND: (404, "Not found."),
     ErrorCode.CONFLICT: (409, "The record changed or is in the wrong state."),
+    ErrorCode.BAD_REQUEST: (400, "The request could not be understood."),
     ErrorCode.VALIDATION_ERROR: (422, "Some fields are invalid."),
     ErrorCode.RATE_LIMITED: (429, "Too many requests."),
     ErrorCode.INTERNAL_ERROR: (500, "Something went wrong."),
     ErrorCode.DEPENDENCY_UNAVAILABLE: (503, "A required service is unavailable."),
 }
 TITLES = {
+    400: "Bad Request",
     401: "Unauthorized",
     403: "Forbidden",
     404: "Not Found",
@@ -146,6 +150,12 @@ def register_error_handlers(app: FastAPI) -> None:
             code, status = ErrorCode.INTERNAL_ERROR, 500
         headers = dict(exc.headers) if exc.headers else None
         return _problem(request, code, status=status, detail=detail, headers=headers)
+
+    @app.exception_handler(OperationalError)
+    @app.exception_handler(InterfaceError)
+    async def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+        """Postgres down: 503 with Retry-After so the load balancer drains traffic."""
+        return _problem(request, ErrorCode.DEPENDENCY_UNAVAILABLE)
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception) -> JSONResponse:

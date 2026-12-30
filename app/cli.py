@@ -22,18 +22,20 @@ from app.observability.logging import configure_logging
 DEFAULT_DATASETS = Path(__file__).resolve().parents[1] / "doc" / "datasets"
 
 
+def _normalise_email(email: str) -> str:
+    email = email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise AppError(ErrorCode.VALIDATION_ERROR, "Enter a valid email address.")
+    return email
+
+
 async def create_first_admin(
     db_factory: async_sessionmaker[AsyncSession],
     cipher: FieldCipher,
     settings: Settings,
     email: str,
 ) -> str:
-    email = email.strip().lower()
-    allowed = [d.lower() for d in settings.staff_email_domains]
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or (
-        email.rpartition("@")[2] not in allowed
-    ):
-        raise AppError(ErrorCode.VALIDATION_ERROR, "Use an email in STAFF_EMAIL_DOMAINS.")
+    email = _normalise_email(email)
     hashed = email_hash(settings.phone_pepper, email)
 
     async with db_factory.begin() as db:
@@ -52,6 +54,42 @@ async def create_first_admin(
         )
         await audit(db, "first_admin_created", "SYSTEM", None, staff_id=staff_id)
     return staff_id
+
+
+async def seed_demo_staff(
+    db_factory: async_sessionmaker[AsyncSession],
+    cipher: FieldCipher,
+    settings: Settings,
+    admin_email: str,
+    officer_email: str,
+) -> dict[str, str]:
+    """Create one admin and one officer by email. Existing emails are left untouched."""
+    admin_email = _normalise_email(admin_email)
+    officer_email = _normalise_email(officer_email)
+    if admin_email == officer_email:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "Use two different email addresses.")
+    created: dict[str, str] = {}
+    async with db_factory.begin() as db:
+        await lock_admin_changes(db)
+        for role, email in (("admin", admin_email), ("officer", officer_email)):
+            hashed = email_hash(settings.phone_pepper, email)
+            existing = await db.scalar(
+                select(StaffUser.staff_id).where(StaffUser.email_hash == hashed)
+            )
+            if existing:
+                created[role] = f"existing {existing}"
+                continue
+            staff_id = await add_staff(
+                db,
+                cipher,
+                email=email,
+                email_hash=hashed,
+                role=role,
+                department_id=None,
+            )
+            await audit(db, "demo_staff_seeded", "SYSTEM", None, staff_id=staff_id, role=role)
+            created[role] = f"created {staff_id}"
+    return created
 
 
 async def set_triage_officer(
@@ -110,6 +148,12 @@ async def _run(args: argparse.Namespace) -> str:
         if args.command == "set-triage":
             staff_id = await set_triage_officer(factory, settings, args.email, not args.off)
             return f"Triage {'off' if args.off else 'on'}: {staff_id}"
+        if args.command == "seed-staff":
+            cipher = FieldCipher.from_settings(settings)
+            result = await seed_demo_staff(
+                factory, cipher, settings, args.admin_email, args.officer_email
+            )
+            return f"Demo staff: admin {result['admin']}; officer {result['officer']}"
         if args.command in ("seed", "reset"):
             cipher = FieldCipher.from_settings(settings)
             datasets = Path(args.datasets) if args.datasets else DEFAULT_DATASETS
@@ -144,6 +188,9 @@ def main() -> None:
     triage = commands.add_parser("set-triage")
     triage.add_argument("--email", required=True)
     triage.add_argument("--off", action="store_true")
+    demo = commands.add_parser("seed-staff")
+    demo.add_argument("--admin-email", required=True)
+    demo.add_argument("--officer-email", required=True)
     seed = commands.add_parser("seed")
     seed.add_argument("--datasets", default=str(DEFAULT_DATASETS))
     reset = commands.add_parser("reset")

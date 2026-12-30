@@ -16,7 +16,6 @@ from app.db.models import (
     ReviewItem,
     StaffDepartment,
     StaffUser,
-    WorkOrder,
 )
 from app.domain.audit import append_event
 from app.domain.policy import EffectivePolicy
@@ -122,19 +121,16 @@ async def assign(
     policy: EffectivePolicy | None = None,
 ) -> None:
     """Spec 14.7. With no officer, the status stays and an admin is alerted."""
-    policy_version_id: str | None
     if policy is not None:
         department_id = policy.department_id
         sla_days = policy.sla_days
         default_assignee = policy.assignee
-        policy_version_id = policy.policy_version_id
     else:
         if category is None:
             raise LookupError("Category is required without an effective policy")
         department_id = category.responsible_department_id
         sla_days = category.sla_days
         default_assignee = category.default_assignee
-        policy_version_id = complaint.policy_version_id
     ids = {"complaint_id": complaint.complaint_id, "department_id": department_id}
     await create_promises(
         db,
@@ -160,17 +156,18 @@ async def assign(
         await db.flush()
         return
 
+    complaint.department_id = department_id
     complaint.assigned_staff_id = staff_id
     await change_status(db, complaint, Status.ASSIGNED, actor, actor_id=actor_id)
     await _settle_assignment(db, complaint.complaint_id)
-    db.add(
-        WorkOrder(
-            id=new_ulid(),
-            complaint_id=complaint.complaint_id,
-            department_id=department_id,
-            assignee_staff_id=staff_id,
-            policy_version_id=policy_version_id,
-        )
+    from app.domain.work_orders import create_tasks_for_complaint
+
+    await create_tasks_for_complaint(
+        db,
+        complaint,
+        policy=policy,
+        actor_type=actor.value,
+        actor_id=actor_id,
     )
     department = await db.get(Department, department_id)
     payload = ids | {

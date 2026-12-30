@@ -31,7 +31,7 @@ from app.llm.types import ChatMessage
 SYSTEM_PROMPT_NAME = "assistant/system"
 POLICY_DIGEST_NAME = "assistant/policy_digest"
 SYSTEM_PROMPT_VERSION = "v2"
-POLICY_DIGEST_VERSION = "v2"
+POLICY_DIGEST_VERSION = "v3"
 PROMPT_VERSION = (
     f"{SYSTEM_PROMPT_NAME}/{SYSTEM_PROMPT_VERSION}+{POLICY_DIGEST_NAME}/{POLICY_DIGEST_VERSION}"
 )
@@ -173,6 +173,17 @@ def _chunks_text(chunks: Sequence[EvidenceChunk]) -> str:
     return "\n\n".join(f"[{chunk.source_id}] {chunk.text}" for chunk in chunks)
 
 
+def _role_block(text: str, role: str) -> str:
+    """Select the role-specific block from the policy digest (v3+)."""
+    role_name = "staff" if role in ("officer", "admin") else "citizen"
+    start = f"<!-- role:{role_name} -->"
+    end = f"<!-- /role:{role_name} -->"
+    if start not in text or end not in text:
+        return text
+    body = text.split(start, 1)[1].split(end, 1)[0]
+    return body.strip()
+
+
 def _language_line(language: str) -> str:
     name = LANGUAGE_NAMES.get(language, "English")
     resolved = language if language in LANGUAGE_NAMES else "en"
@@ -198,9 +209,10 @@ def build_context(
 
     # 2. Role and policy digest, with the reply language.
     digest_template = load_prompt(POLICY_DIGEST_NAME, POLICY_DIGEST_VERSION)
+    digest_source = _role_block(digest_template.text.strip(), role)
     language_line = _language_line(language)
     digest_body = _truncate_to_tokens(
-        digest_template.text.strip(),
+        digest_source,
         max(0, POLICY_DIGEST_BUDGET - estimate_tokens(language_line) - 1),
     )
     digest_text = f"{digest_body}\n{language_line}".strip()

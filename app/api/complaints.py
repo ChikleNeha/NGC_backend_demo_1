@@ -30,6 +30,8 @@ from app.domain.complaint_views import (
     resolve_language,
 )
 from app.domain.escalation import trigger_escalation
+from app.domain.evidence import EvidenceError
+from app.domain.evidence_service import record_single
 from app.domain.masking import mask_text
 from app.domain.promises import settle_promise
 from app.domain.routing import change_status
@@ -371,3 +373,48 @@ async def _settle_resolution(db: AsyncSession, complaint: Complaint) -> None:
     )
     if promise:
         await settle_promise(db, promise.promise_id, kept=datetime.now(UTC) <= promise.due_at)
+
+
+# ---- Ext 4 evidence upload --------------------------------------------------------
+from fastapi import File, UploadFile  # noqa: E402  (imported at module level for clarity)
+
+
+class EvidenceUploadIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    image: UploadFile = Field(description="The complaint evidence image (JPEG/PNG/WebP)")
+
+
+@router.post(
+    "/complaints/{public_id}/evidence",
+    summary="Upload evidence image and run quality checks",
+)
+async def upload_evidence(
+    public_id: str,
+    upload: Annotated[UploadFile, File(...)],
+    principal: Reader,
+    db: Db,
+) -> dict[str, object]:
+    """Validate one uploaded evidence photo.  Deterministic checks only.
+
+    Returns the quality verdict, any flags, and the SHA-256 of the file.  The
+    image bytes and EXIF are never logged or included in the response.
+    """
+    complaint = await _own_complaint(db, public_id, principal.subject_id)
+    raw = await upload.read()
+    if not raw:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "No image data supplied")
+    try:
+        item = await record_single(db, complaint, raw, actor_id=principal.subject_id)
+    except EvidenceError as exc:
+        raise AppError(ErrorCode.VALIDATION_ERROR, f"Image rejected: {exc}") from None
+    await db.commit()
+    return {
+        "evidence_id": item.evidence_id,
+        "verdict": item.verdict,
+        "flags": item.flags_json or [],
+        "sha256": item.sha256,
+        "phash": item.phash,
+        "width": item.width,
+        "height": item.height,
+        "captured_at": item.captured_at.isoformat() if item.captured_at else None,
+    }

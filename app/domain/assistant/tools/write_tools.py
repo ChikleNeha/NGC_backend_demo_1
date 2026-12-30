@@ -558,16 +558,23 @@ async def _escalate_to_human(
         except ValueError:
             conversation.state = ConversationState.HANDED_OFF.value
             conversation.updated_at = datetime.now(UTC)
+    from app.domain.assistant.edge_cases import duty_contact
+
+    payload: dict[str, object] = {
+        "review_id": review_id,
+        "conversation_id": conversation.id,
+        "reason": args.reason,
+        "priority": priority,
+    }
+    if args.reason == "crisis":
+        contact = duty_contact(_settings(ctx))
+        if contact:
+            payload["duty_contact"] = contact
     session.add(
         Outbox(
             id=new_ulid(),
             topic="admin_alert.assistant_escalation",
-            payload={
-                "review_id": review_id,
-                "conversation_id": conversation.id,
-                "reason": args.reason,
-                "priority": priority,
-            },
+            payload=payload,
         )
     )
     # Only the masked note text may ever be stored; raw text never reaches the DB.

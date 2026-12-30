@@ -36,6 +36,8 @@ TOPIC_ESCALATION_OWNER = "notification.escalation_owner"
 TOPIC_ADMIN_ESCALATION_HUMAN = "admin_alert.escalation_human_intervention"
 TOPIC_ADMIN_ESCALATION_ASSIGNMENT = "admin_alert.escalation_assignment_missing"
 TOPIC_DEPARTMENT_REASSIGNED = "department.reassigned"
+TOPIC_TASK_LOOP_OWNER = "notification.task_loop_owner"
+TOPIC_ADMIN_TASK_LOOP_SENIOR = "admin_alert.task_loop_senior_missing"
 TOPIC_OUTBOX_DEAD = "admin_alert.outbox_dead"
 
 CITIZEN_TEMPLATES: dict[str, dict[str, str]] = {
@@ -104,6 +106,14 @@ STAFF_TEMPLATES: dict[str, str] = {
     TOPIC_OUTBOX_DEAD: (
         "Admin alert: queued event {outbox_id} for topic {topic} could not be delivered."
         " Sign in to review."
+    ),
+    TOPIC_TASK_LOOP_OWNER: (
+        "A task on complaint {reference} was blocked from looping and assigned to you."
+        " Sign in to review it."
+    ),
+    TOPIC_ADMIN_TASK_LOOP_SENIOR: (
+        "Admin alert: a blocked task loop on complaint {reference} had no senior officer"
+        " assignment; an active officer was assigned. Sign in to review."
     ),
 }
 
@@ -336,6 +346,37 @@ async def _notify_escalation_owner(
     )
 
 
+async def _notify_task_loop_owner(
+    db: AsyncSession, row: Outbox, *, sender: NotificationSender
+) -> int:
+    owner_id = row.payload.get("owner_staff_id")
+    if not isinstance(owner_id, str):
+        return 0
+    reference = "-"
+    complaint_id = row.payload.get("complaint_id")
+    if isinstance(complaint_id, str):
+        complaint = await db.get(Complaint, complaint_id)
+        if complaint is not None:
+            reference = complaint.public_id
+    body = render_staff(
+        TOPIC_TASK_LOOP_OWNER,
+        reference=reference,
+        outbox_id=row.id,
+        topic=row.topic,
+    )
+    planned = [PlannedNotification(recipient_id=owner_id, language="en", discreet=0, body=body)]
+    return await _deliver(
+        db,
+        outbox_id=row.id,
+        recipient_type="staff",
+        channel="email",
+        template_key=TOPIC_TASK_LOOP_OWNER,
+        complaint_id=complaint_id if isinstance(complaint_id, str) else None,
+        planned=planned,
+        sender=sender,
+    )
+
+
 def _detail_of(payload: Mapping[str, Any]) -> dict[str, str | int | bool | None]:
     return {k: v for k, v in payload.items() if isinstance(v, str | int | bool) or v is None}
 
@@ -436,6 +477,8 @@ async def handle_outbox_topic(
         return await _notify_citizen(db, row, template_key="complaint_escalated", sender=adapter)
     if row.topic == TOPIC_ESCALATION_OWNER:
         return await _notify_escalation_owner(db, row, sender=adapter)
+    if row.topic == TOPIC_TASK_LOOP_OWNER:
+        return await _notify_task_loop_owner(db, row, sender=adapter)
     if row.topic == TOPIC_DEPARTMENT_REASSIGNED:
         return await _notify_department(db, row, sender=adapter)
     raise UnhandledTopicError(row.topic)

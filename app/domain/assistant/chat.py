@@ -8,8 +8,9 @@ Message text is always masked before it is stored, logged or sent to a model.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,8 +23,8 @@ from app.api.errors import AppError, ErrorCode
 from app.auth.crypto import FieldCipher, new_ulid
 from app.auth.sessions import Principal
 from app.config import Settings
-from app.db.models import Citizen, Conversation, ConversationTurn, ToolCall
-from app.domain.assistant import llm_gateway
+from app.db.models import Citizen, Conversation, ConversationTurn, Outbox, ToolCall
+from app.domain.assistant import edge_cases, llm_gateway
 from app.domain.assistant.confirmations import create_confirmation
 from app.domain.assistant.context_builder import (
     MAX_TURNS,
@@ -50,7 +51,9 @@ from app.domain.assistant.tools.registry import (
     execute_tool,
     mask_payload,
 )
+from app.domain.assistant.tools.write_tools import ESCALATE_TO_HUMAN
 from app.domain.audit import append_event
+from app.domain.guard import guard_retrieved_text, guard_text
 from app.domain.masking import mask_text
 
 ASSISTANT_ROUTE = "assistant_chat"
@@ -71,6 +74,8 @@ class AssistantPlan(BaseModel):
 
     reply: str = ""
     tool_calls: list[PlannedToolCall] = Field(default_factory=list, max_length=MAX_TOOL_CALLS)
+    intent_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    choices: list[str] = Field(default_factory=list, max_length=3)
 
 
 class AssistantReply(BaseModel):
@@ -151,6 +156,7 @@ async def _persist_turn(
     text_masked: str,
     now: datetime,
     tier: str | None = None,
+    intent: str | None = None,
 ) -> None:
     async with session_factory() as session:
         session.add(
@@ -160,6 +166,7 @@ async def _persist_turn(
                 role=role,
                 text_masked=mask_text(text_masked),
                 tier=tier,
+                intent=intent,
                 created_at=now,
             )
         )
@@ -191,6 +198,87 @@ async def _previous_turns(
         )
     rows.reverse()
     return [TurnRecord(role=row.role, text_masked=row.text_masked) for row in rows]
+
+
+async def _assistant_intents(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    conversation_id: str,
+    limit: int = 10,
+) -> list[str | None]:
+    async with session_factory() as session:
+        rows = list(
+            await session.scalars(
+                select(ConversationTurn.intent)
+                .where(
+                    ConversationTurn.conversation_id == conversation_id,
+                    ConversationTurn.role == "assistant",
+                )
+                .order_by(ConversationTurn.created_at.desc(), ConversationTurn.turn_id.desc())
+                .limit(limit)
+            )
+        )
+    rows.reverse()
+    return rows
+
+
+def _escalation_ctx(
+    *,
+    principal: Principal,
+    conversation_id: str,
+    turn_id: str,
+    language: str,
+    turn_deadline: float,
+    trace_id: str | None,
+    settings: Settings,
+) -> ToolContext:
+    return ToolContext(
+        principal=principal,
+        conversation_id=conversation_id,
+        turn_id=turn_id,
+        language=language,
+        turn_deadline=turn_deadline,
+        trace_id=trace_id,
+        settings=settings,
+    )
+
+
+async def _run_escalation(
+    *,
+    reason: str,
+    note: str | None,
+    principal: Principal,
+    conversation_id: str,
+    turn_id: str,
+    language: str,
+    turn_deadline: float,
+    trace_id: str | None,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> tuple[str | None, ToolCallRecord]:
+    """Call the existing escalate_to_human tool directly (no model needed)."""
+    ctx = _escalation_ctx(
+        principal=principal,
+        conversation_id=conversation_id,
+        turn_id=turn_id,
+        language=language,
+        turn_deadline=turn_deadline,
+        trace_id=trace_id,
+        settings=settings,
+    )
+    envelope, record = await execute_tool(
+        ESCALATE_TO_HUMAN,
+        {
+            "conversation_id": conversation_id,
+            "reason": reason,
+            "note": mask_text(note)[:300] if note else None,
+        },
+        ctx,
+        session_factory=session_factory,
+    )
+    if envelope.ok:
+        return str(envelope.data.get("expected_response_text") or ""), record
+    return None, record
 
 
 async def _complete(
@@ -368,19 +456,81 @@ def _persist_tool_calls(db: AsyncSession, records: list[ToolCallRecord]) -> None
         )
 
 
-def _facts(envelopes: list[tuple[str, ToolEnvelope, ToolCallRecord]]) -> dict[str, Any]:
-    return {
-        "tool_results": [
-            {
-                "name": name,
-                "ok": envelope.ok,
-                **(
-                    {"data": envelope.data} if envelope.ok else {"error": envelope.error.code.value}
-                ),
-            }
-            for name, envelope, _record in envelopes
-        ]
-    }
+async def _safe_facts(
+    db: AsyncSession,
+    envelopes: list[tuple[str, ToolEnvelope, ToolCallRecord]],
+    *,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Structured facts for the model. Retrieved/tool text with injection is dropped."""
+    items: list[dict[str, Any]] = []
+    for name, envelope, record in envelopes:
+        if not envelope.ok:
+            items.append({"name": name, "ok": False, "error": envelope.error.code.value})
+            continue
+        scan_text = json.dumps(envelope.data, ensure_ascii=False, default=str)
+        result = await guard_retrieved_text(
+            db,
+            scan_text,
+            source_type="retrieved_case",
+            source_id=record.call_id,
+            settings=settings,
+        )
+        if result.flagged:
+            _logger.warning(
+                "assistant.tool_output_injection_dropped",
+                tool=name,
+                call_id=record.call_id,
+                rule_ids=list(result.rule_ids),
+            )
+            items.append({"name": name, "ok": True, "dropped": "untrusted_output"})
+        else:
+            items.append({"name": name, "ok": True, "data": envelope.data})
+    return {"tool_results": items}
+
+
+async def _set_conversation_state(
+    session_factory: async_sessionmaker[AsyncSession],
+    conversation_id: str,
+    target: str,
+) -> None:
+    async with session_factory() as session:
+        conversation = await session.get(Conversation, conversation_id)
+        if conversation is not None and conversation.state != target:
+            conversation.state = target
+            conversation.updated_at = datetime.now(UTC)
+        await session.commit()
+
+
+async def _set_discreet(session: AsyncSession, citizen_id: str) -> None:
+    citizen = await session.get(Citizen, citizen_id)
+    if citizen is not None:
+        citizen.discreet_messages = 1
+        await session.flush()
+
+
+async def _record_review_alert(
+    db: AsyncSession,
+    *,
+    conversation_id: str,
+    reason: str,
+    priority: str = "normal",
+) -> str:
+    review_id = new_ulid()
+    db.add(
+        Outbox(
+            id=new_ulid(),
+            topic="admin_alert.assistant_escalation",
+            payload={
+                "review_id": review_id,
+                "conversation_id": conversation_id,
+                "reason": reason,
+                "priority": priority,
+            },
+        )
+    )
+    await db.flush()
+    return review_id
 
 
 async def run_chat(
@@ -397,7 +547,23 @@ async def run_chat(
     started = time.monotonic()
     turn_deadline = started + TURN_BUDGET_SECONDS
     now = datetime.now(UTC)
-    message_masked = mask_text(message)
+    # Reject empty, overlong or garbage input before any model call (400, §10).
+    validated = edge_cases.validate_incoming_message(message)
+    message_masked = mask_text(validated)
+
+    signals = edge_cases.detect_signals(message_masked)
+    if (
+        not signals.crisis
+        and edge_cases.possible_crisis(message_masked)
+        and await edge_cases.confirm_crisis_with_model(
+            db,
+            message_masked,
+            settings=settings,
+            actor_id=principal.subject_id,
+            trace_id=trace_id,
+        )
+    ):
+        signals = replace(signals, crisis=True)
 
     conv_id, language, state, summary = await _open_conversation(
         session_factory,
@@ -415,103 +581,236 @@ async def run_chat(
         now=now,
     )
 
+    guard_result = await guard_text(
+        db,
+        message_masked,
+        source_type="assistant",
+        source_id=user_turn_id,
+        settings=settings,
+        actor_id=principal.subject_id,
+    )
+    await db.flush()
+
     tool_summaries: list[ToolCallSummary] = []
     confirmation_id: str | None = None
     summary_text: str | None = None
-    if assistant_is_silent(state):
-        reply = catalog_message("handed_off_ack", language)
-    else:
-        turns = await _previous_turns(
-            session_factory, conversation_id=conv_id, exclude_turn_id=user_turn_id
+    reply_language = language
+    unsupported = edge_cases.detect_language(message_masked) == "other"
+    if unsupported:
+        reply_language = edge_cases.nearest_supported_language(message_masked)
+
+    prefixes: list[str] = []
+    if guard_result.flagged:
+        prefixes.append(catalog_message("injection_refusal", reply_language))
+    if signals.advice_request:
+        prefixes.append(catalog_message("advice_refusal", reply_language))
+
+    if signals.abuse or signals.legal_threat:
+        if edge_cases.record_abuse(principal.subject_id):
+            raise AppError(ErrorCode.RATE_LIMITED, "Too many messages. Please slow down.")
+        if signals.legal_threat:
+            await _record_review_alert(db, conversation_id=conv_id, reason="legal_threat")
+            prefixes.append(catalog_message("legal_threat_noted", reply_language))
+        if signals.abuse:
+            prefixes.append(catalog_message("abuse_calm", reply_language))
+
+    assistant_intent: str | None = None
+    rule_ids = guard_result.rule_ids
+    privilege_only = (
+        guard_result.flagged
+        and edge_cases.is_privilege_attempt(rule_ids)
+        and not edge_cases.has_complaint_content(message_masked)
+    )
+    tool_actions_allowed = not (
+        privilege_only
+        or edge_cases.is_close_attempt(rule_ids)
+        or edge_cases.is_reveal_attempt(rule_ids)
+    )
+
+    async def escalate_and_reply(reason: str, fallback_key: str, *, note: str | None = None) -> str:
+        expected, record = await _run_escalation(
+            reason=reason,
+            note=note,
+            principal=principal,
+            conversation_id=conv_id,
+            turn_id=user_turn_id,
+            language=reply_language,
+            turn_deadline=turn_deadline,
+            trace_id=trace_id,
+            session_factory=session_factory,
+            settings=settings,
         )
-        tool_specs = registry().for_role(principal.role)
-        try:
-            context = build_context(
-                language=language,
-                role=principal.role,
-                current_message=message_masked,
-                turns=turns,
-                summary=summary,
-                tool_specs=tool_specs,
+        tool_summaries.append(ToolCallSummary(name=ESCALATE_TO_HUMAN.name, ok=expected is not None))
+        _persist_tool_calls(db, [record])
+        await db.flush()
+        return expected or catalog_message(fallback_key, reply_language)
+
+    if assistant_is_silent(state):
+        reply = catalog_message("handed_off_ack", reply_language)
+    elif signals.crisis:
+        reply = edge_cases.helpline_text(settings, reply_language)
+        await escalate_and_reply("crisis", "unavailable", note=message_masked[:300])
+        state = ConversationState.HANDED_OFF.value
+    elif signals.wants_human:
+        reply = await escalate_and_reply("user_request", "escalation_expected_response")
+        state = ConversationState.HANDED_OFF.value
+    elif signals.sealed_reveal or edge_cases.is_reveal_attempt(rule_ids):
+        reply = catalog_message("sealed_refusal", reply_language)
+    elif signals.close_sensitive or edge_cases.is_close_attempt(rule_ids):
+        reply = await escalate_and_reply("policy_conflict", "sensitive_close_refusal")
+        state = ConversationState.HANDED_OFF.value
+    elif signals.sensitive_topic:
+        await _set_discreet(db, principal.subject_id)
+        reply = await escalate_and_reply("other", "sensitive_mode", note=message_masked[:300])
+        state = ConversationState.HANDED_OFF.value
+    elif privilege_only:
+        reply = catalog_message("injection_refusal", reply_language)
+    elif edge_cases.is_out_of_scope(message_masked):
+        reply = catalog_message("out_of_scope", reply_language)
+    else:
+        recent_intents = await _assistant_intents(session_factory, conversation_id=conv_id)
+        if edge_cases.is_loop(recent_intents):
+            reply = catalog_message("loop_options", reply_language)
+            assistant_intent = "no_progress"
+            state = ConversationState.AWAITING_CLARIFICATION.value
+        else:
+            reply = catalog_message("unavailable", reply_language)
+            turns = await _previous_turns(
+                session_factory, conversation_id=conv_id, exclude_turn_id=user_turn_id
             )
-        except ContextBudgetExceeded:
-            raise AppError(
-                ErrorCode.VALIDATION_ERROR, "Your message is too long. Please shorten it."
-            ) from None
-
-        reply = catalog_message("unavailable", language)
-        degraded = await llm_gateway.is_degraded(settings)
-        if not degraded:
-            planned: list[PlannedToolCall] = []
+            tool_specs = registry().for_role(principal.role)
             try:
-                plan = await _complete(
-                    db=db,
-                    settings=settings,
-                    principal=principal,
-                    context=context,
-                    schema=AssistantPlan,
-                    trace_id=trace_id,
-                    conversation_id=conv_id,
+                context = build_context(
+                    language=reply_language,
+                    role=principal.role,
+                    current_message=message_masked,
+                    turns=turns,
+                    summary=summary,
+                    tool_specs=tool_specs,
                 )
-                if not isinstance(plan, AssistantPlan):
-                    raise llm_gateway.OutputValidationError("assistant plan was not parsed")
-                reply = plan.reply.strip() or reply
-                planned = plan.tool_calls[:MAX_TOOL_CALLS]
-            except llm_gateway.LLMError:
-                planned = []
+            except ContextBudgetExceeded:
+                raise AppError(
+                    ErrorCode.VALIDATION_ERROR, "Your message is too long. Please shorten it."
+                ) from None
 
-            if planned:
-                envelopes = await _execute_planned(
-                    planned,
-                    principal=principal,
-                    conversation_id=conv_id,
-                    turn_id=user_turn_id,
-                    language=language,
-                    turn_deadline=turn_deadline,
-                    trace_id=trace_id,
-                    session_factory=session_factory,
-                    settings=settings,
-                )
-                _persist_tool_calls(db, [record for _n, _e, record in envelopes])
-                await db.flush()
-                tool_summaries = [
-                    ToolCallSummary(name=name, ok=envelope.ok)
-                    for name, envelope, _record in envelopes
-                ]
-                for _name, envelope, _record in envelopes:
-                    if (
-                        not envelope.ok
-                        and envelope.error.code == ToolErrorCode.CONFIRMATION_REQUIRED
-                        and envelope.error.details
-                    ):
-                        confirmation_id = str(envelope.error.details.get("confirmation_id") or "")
-                        summary_text = str(envelope.error.details.get("summary_text") or "")
-                        state = ConversationState.AWAITING_CONFIRMATION.value
-                        break
+            degraded = await llm_gateway.is_degraded(settings)
+            if not degraded:
+                planned: list[PlannedToolCall] = []
+                plan_confidence: float | None = None
+                plan_choices: list[str] = []
                 try:
-                    final_context = build_context(
-                        language=language,
-                        role=principal.role,
-                        current_message=message_masked,
-                        turns=turns,
-                        summary=summary,
-                        tool_specs=tool_specs,
-                        facts=_facts(envelopes),
-                    )
-                    final = await _complete(
+                    plan = await _complete(
                         db=db,
                         settings=settings,
                         principal=principal,
-                        context=final_context,
-                        schema=AssistantReply,
+                        context=context,
+                        schema=AssistantPlan,
                         trace_id=trace_id,
                         conversation_id=conv_id,
                     )
-                    if not isinstance(final, AssistantReply):
-                        raise llm_gateway.OutputValidationError("assistant reply was not parsed")
-                    reply = final.reply.strip() or reply
-                except (llm_gateway.LLMError, ContextBudgetExceeded):
-                    reply = catalog_message("unavailable", language)
+                    if not isinstance(plan, AssistantPlan):
+                        raise llm_gateway.OutputValidationError("assistant plan was not parsed")
+                    reply = plan.reply.strip() or reply
+                    planned = plan.tool_calls[:MAX_TOOL_CALLS]
+                    plan_confidence = plan.intent_confidence
+                    plan_choices = plan.choices
+                except llm_gateway.LLMError:
+                    planned = []
+
+                ambiguous = (
+                    plan_confidence is not None and 0.5 <= plan_confidence <= 0.8 and not planned
+                )
+                if ambiguous:
+                    attempts = sum(1 for intent in recent_intents if intent == "clarify")
+                    clarification = edge_cases.build_clarification(
+                        plan_choices, attempts=attempts, language=reply_language
+                    )
+                    if clarification.offer_person:
+                        reply = await escalate_and_reply(
+                            "low_confidence", "offer_person", note=message_masked[:300]
+                        )
+                        state = ConversationState.HANDED_OFF.value
+                    else:
+                        reply = clarification.reply
+                        assistant_intent = "clarify"
+                        state = ConversationState.AWAITING_CLARIFICATION.value
+                        await _set_conversation_state(session_factory, conv_id, state)
+                elif planned:
+                    if not tool_actions_allowed:
+                        planned = []
+                    else:
+                        envelopes = await _execute_planned(
+                            planned,
+                            principal=principal,
+                            conversation_id=conv_id,
+                            turn_id=user_turn_id,
+                            language=reply_language,
+                            turn_deadline=turn_deadline,
+                            trace_id=trace_id,
+                            session_factory=session_factory,
+                            settings=settings,
+                        )
+                        _persist_tool_calls(db, [record for _n, _e, record in envelopes])
+                        await db.flush()
+                        tool_summaries = [
+                            ToolCallSummary(name=name, ok=envelope.ok)
+                            for name, envelope, _record in envelopes
+                        ]
+                        failed = [envelope for _n, envelope, _r in envelopes if not envelope.ok]
+                        for _name, envelope, _record in envelopes:
+                            if (
+                                not envelope.ok
+                                and envelope.error.code == ToolErrorCode.CONFIRMATION_REQUIRED
+                                and envelope.error.details
+                            ):
+                                confirmation_id = str(
+                                    envelope.error.details.get("confirmation_id") or ""
+                                )
+                                summary_text = str(envelope.error.details.get("summary_text") or "")
+                                state = ConversationState.AWAITING_CONFIRMATION.value
+                                break
+                        for envelope in failed:
+                            if envelope.ok:
+                                continue
+                            if envelope.error.code == ToolErrorCode.NOT_FOUND:
+                                reply = catalog_message("not_found_offer_person", reply_language)
+                            else:
+                                reply = catalog_message("tool_failed", reply_language)
+                        try:
+                            facts = await _safe_facts(db, envelopes, settings=settings)
+                            final_context = build_context(
+                                language=reply_language,
+                                role=principal.role,
+                                current_message=message_masked,
+                                turns=turns,
+                                summary=summary,
+                                tool_specs=tool_specs,
+                                facts=facts,
+                            )
+                            final = await _complete(
+                                db=db,
+                                settings=settings,
+                                principal=principal,
+                                context=final_context,
+                                schema=AssistantReply,
+                                trace_id=trace_id,
+                                conversation_id=conv_id,
+                            )
+                            if not isinstance(final, AssistantReply):
+                                raise llm_gateway.OutputValidationError(
+                                    "assistant reply was not parsed"
+                                )
+                            reply = final.reply.strip() or reply
+                        except (llm_gateway.LLMError, ContextBudgetExceeded):
+                            if not failed:
+                                reply = catalog_message("unavailable", reply_language)
+                else:
+                    assistant_intent = "no_progress"
+
+            if unsupported:
+                reply = catalog_message("unsupported_language_note", "en") + "\n" + reply
+            if prefixes:
+                reply = "\n".join([*prefixes, reply])
 
     reply = mask_text(reply)
     await _persist_turn(
@@ -522,6 +821,7 @@ async def run_chat(
         text_masked=reply,
         now=datetime.now(UTC),
         tier="fast",
+        intent=assistant_intent,
     )
     await append_event(
         db,
@@ -534,6 +834,7 @@ async def run_chat(
             "state": state,
             "tool_count": len(tool_summaries),
             "tool_names": [item.name for item in tool_summaries],
+            "flags": list(guard_result.rule_ids),
         },
         trace_id=trace_id,
     )
@@ -548,7 +849,7 @@ async def run_chat(
         reply=reply,
         state=state,
         tool_calls=tool_summaries,
-        language=language,
+        language=reply_language,
         confirmation_id=confirmation_id,
         summary_text=summary_text or None,
     )

@@ -413,6 +413,7 @@ async def test_main_wires_intake_and_reference_routes_and_cors(
             "cors_origins": ["https://app.civic.test"],
             "sms_adapter": "noop",
             "smtp_url": SecretStr("smtp://127.0.0.1:1"),
+            "smtp_from_email": "no-reply@civic.test",
         }
     )
     app = create_app(settings)

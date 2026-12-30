@@ -3,16 +3,28 @@
 import asyncio
 
 from alembic import context
+from sqlalchemy.dialects.postgresql import base as pg_base
 from sqlalchemy.engine import Connection
 
 from app.config import get_settings
 from app.db.base import Base
 from app.db.models import reference  # noqa: F401  (registers the tables)
+from app.db.models.search import HalfVector
 from app.db.session import create_db_engine
+
+# Teach SQLAlchemy's PostgreSQL reflection about pgvector's halfvec so Alembic can
+# compare columns without "Did not recognize type" warnings.
+pg_base.ischema_names.setdefault("halfvec", HalfVector)
 
 
 def _run(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=Base.metadata)
+    # pgvector's halfvec is a user-defined type; reflection reports it as USER-DEFINED,
+    # so type comparison is disabled to keep `alembic check` parity focused on structure.
+    context.configure(
+        connection=connection,
+        target_metadata=Base.metadata,
+        compare_type=False,
+    )
     with context.begin_transaction():
         context.run_migrations()
 

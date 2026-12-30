@@ -13,7 +13,7 @@ from app.config import Settings
 from app.db.models import Citizen, OtpChallenge, StaffUser
 
 PHONE = "+919876543210"
-EMAIL = "officer@civic.test"
+EMAIL = "officer@gmail.com"
 IP = "10.0.0.1"
 Db = async_sessionmaker[AsyncSession]
 
@@ -118,7 +118,7 @@ async def test_request_limits_and_prefixes(service: OtpService) -> None:
 
 
 async def test_unknown_staff_gets_no_code(service: OtpService, db: Db) -> None:
-    requested = await service.request_staff("nobody@civic.test", IP, None)
+    requested = await service.request_staff("nobody@gmail.com", IP, None)
     assert requested.send is None
     assert len(requested.challenge_id) == 26
     async with db() as session:
@@ -167,3 +167,36 @@ async def test_test_mode_uses_the_fixed_code(
     )
     requested = await service.request_citizen(PHONE, "signin", IP, None)
     assert await deliver(requested, outbox) == TEST_CODE
+
+
+async def test_test_mode_never_uses_the_fixed_code_for_staff(
+    db: Db, auth_redis: Redis, auth_settings: Settings, outbox: Outbox
+) -> None:
+    settings = auth_settings.model_copy(update={"otp_test_mode": True})
+    service = OtpService(
+        db,
+        RateLimiter(auth_redis),
+        FieldCipher.from_settings(settings),
+        outbox,
+        outbox,
+        settings,
+    )
+    staff_id = new_ulid()
+    encrypted = FieldCipher.from_settings(settings).encrypt(EMAIL, email_context(staff_id))
+    async with db.begin() as session:
+        session.add(
+            StaffUser(
+                staff_id=staff_id,
+                email_hash=service.email_hash(EMAIL),
+                email_enc=encrypted.blob,
+                email_key_id=encrypted.key_id,
+                role="admin",
+            )
+        )
+
+    requested = await service.request_staff(EMAIL, IP, None)
+    assert requested.send is not None
+    code = await deliver(requested, outbox)
+    assert code != TEST_CODE
+    assert len(code) == 6 and code.isdigit()
+    assert await service.verify_staff(requested.challenge_id, EMAIL, code, IP) == staff_id

@@ -69,7 +69,6 @@ class Settings(BaseSettings):
     phone_pepper: SecretStr
     field_encryption_keys: SecretStr
     internal_token_secret: SecretStr
-    staff_email_domains: CsvList
     otp_test_mode: bool = False
     otp_allowed_prefixes: CsvList = ["+91"]
     otp_daily_budget: int = 1000
@@ -110,6 +109,23 @@ class Settings(BaseSettings):
     openrouter_zdr: bool = True
     langfuse_timeout_ms: int = 10_000
 
+    # Evidence verification (Ext 4) - deterministic checks only, no model
+    evidence_max_bytes: int = 5 * 1024 * 1024  # 5 MiB max raw image size
+    reuse_hamming_threshold: int = 80  # percent similarity for hash reuse
+    crop_similarity_threshold: float = 0.25  # ORB inlier ratio for a reused crop
+    crop_min_inliers: int = 20
+    scene_min_inliers: int = 8  # below this, before/after share no fixed features
+    aligned_pixel_diff_max: float = 10.0  # mean abs diff (0-255) for crop confirmation
+    gps_max_meters: float = 50.0  # max distance between GPS points to count as same scene
+    brightness_min: float = 0.2  # normalized min (0-1)
+    brightness_max: float = 0.9  # normalized max (0-1)
+    contrast_min: float = 0.2
+    contrast_max: float = 0.9
+    blur_laplacian_variance_threshold: float = 100.0
+
+    # Knowledge document storage (local content-addressed fallback when S3 is absent)
+    knowledge_storage_dir: str = "var/knowledge"
+
     # Storage
     s3_endpoint: str | None = None
     s3_bucket: str | None = None
@@ -119,6 +135,7 @@ class Settings(BaseSettings):
     # Integrations
     sms_adapter: str | None = None
     smtp_url: SecretStr | None = None
+    smtp_from_email: str | None = None
     n8n_base_url: str | None = None
     webhook_signing_secret: SecretStr | None = None
 
@@ -132,10 +149,14 @@ class Settings(BaseSettings):
     # Flags
     area_status_enabled: bool = False
     semantic_cache_enabled: bool = False
+    # Assistant crisis lane (spec 9.2 escalate_to_human, §10 crisis row)
+    crisis_helpline_en: str | None = None
+    crisis_helpline_mr: str | None = None
+    crisis_helpline_hi: str | None = None
+    duty_contact_email: str | None = None
 
     @field_validator(
         "cors_origins",
-        "staff_email_domains",
         "llm_provider_order",
         "otp_allowed_prefixes",
         mode="before",
@@ -146,7 +167,7 @@ class Settings(BaseSettings):
             return [item.strip() for item in value.split(",") if item.strip()]
         return value
 
-    @field_validator("cors_origins", "staff_email_domains", "otp_allowed_prefixes")
+    @field_validator("cors_origins", "otp_allowed_prefixes")
     @classmethod
     def not_empty(cls, value: list[str]) -> list[str]:
         if not value:

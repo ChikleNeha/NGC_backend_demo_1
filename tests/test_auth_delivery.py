@@ -40,7 +40,7 @@ def settings(env: Environment, **values: Any) -> Settings:
     defaults: dict[str, Any] = {
         "sms_adapter": "noop",
         "smtp_url": SecretStr("smtp://mail.test:1025"),
-        "staff_email_domains": ["civic.test"],
+        "smtp_from_email": "verified@brevo.test",
     }
     return Settings.model_construct(env=env, **(defaults | values))
 
@@ -53,7 +53,7 @@ async def test_email_carries_the_code(env: Environment, uses_tls: bool) -> None:
 
     message = FakeSMTP.sent[0]
     assert message["To"] == "officer@civic.test"
-    assert message["From"] == "no-reply@civic.test"
+    assert message["From"] == "verified@brevo.test"
     assert "123456" in message.get_content()
     assert ("starttls" in FakeSMTP.calls) is uses_tls
 
@@ -81,3 +81,9 @@ def test_noop_sms_is_rejected_in_production() -> None:
 def test_bad_smtp_setting_fails(url: SecretStr | None) -> None:
     with pytest.raises(ValueError, match="SMTP_URL"):
         create_email_sender(settings(Environment.LOCAL, smtp_url=url))
+
+
+@pytest.mark.parametrize("from_email", [None, ""])
+def test_missing_from_email_fails(from_email: str | None) -> None:
+    with pytest.raises(ValueError, match="SMTP_FROM_EMAIL"):
+        create_email_sender(settings(Environment.LOCAL, smtp_from_email=from_email))
