@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
 from app.db.session import create_db_engine, create_session_factory
+from app.domain.escalation import check_escalations
 from app.domain.retention import purge_expired
 from app.domain.watchtower import check_promises
 from app.workers.celery_app import celery_app, publish_outbox_row
@@ -24,6 +25,7 @@ from app.workers.outbox import (
 
 TASK_SWEEP = "workers.sweep_outbox"
 TASK_WATCHTOWER = "workers.check_promises"
+TASK_ESCALATIONS = "workers.check_escalations"
 TASK_RETENTION = "workers.purge_retention"
 
 type Work[T] = Callable[[async_sessionmaker[AsyncSession]], Awaitable[T]]
@@ -72,6 +74,19 @@ async def _watchtower() -> dict[str, int]:
     return await _with_factory(work)
 
 
+async def _escalations() -> dict[str, int]:
+    async def work(factory: async_sessionmaker[AsyncSession]) -> dict[str, int]:
+        async with factory.begin() as db:
+            report = await check_escalations(db)
+        return {
+            "triggered": report.triggered,
+            "advanced": report.advanced,
+            "human_flagged": report.human_flagged,
+        }
+
+    return await _with_factory(work)
+
+
 async def _retention() -> dict[str, int]:
     async def work(factory: async_sessionmaker[AsyncSession]) -> dict[str, int]:
         async with factory.begin() as db:
@@ -108,6 +123,11 @@ def deliver_outbox_task(outbox_id: str) -> str:
 @celery_app.task(name=TASK_WATCHTOWER, **RETRY)  # type: ignore[untyped-decorator]
 def check_promises_task() -> dict[str, int]:
     return asyncio.run(_watchtower())
+
+
+@celery_app.task(name=TASK_ESCALATIONS, **RETRY)  # type: ignore[untyped-decorator]
+def check_escalations_task() -> dict[str, int]:
+    return asyncio.run(_escalations())
 
 
 @celery_app.task(name=TASK_RETENTION, **RETRY)  # type: ignore[untyped-decorator]

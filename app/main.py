@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     admin_demo,
+    admin_escalation,
     admin_ingest,
     admin_invitations,
     admin_policy,
@@ -19,6 +20,7 @@ from app.api import (
     intake,
     reference,
     staff_complaints,
+    staff_work_orders,
 )
 from app.api.deps import CSRF_HEADER, DEVICE_HEADER, AuthServices
 from app.api.errors import register_error_handlers
@@ -99,10 +101,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(admin_invitations.router)
     app.include_router(staff_complaints.router)
+    app.include_router(staff_work_orders.router)
     app.include_router(admin_staff.router)
     app.include_router(admin_ingest.router)
     app.include_router(admin_policy.router)
     app.include_router(admin_demo.router)
+    app.include_router(admin_escalation.router)
     app.include_router(intake.router)
     app.include_router(reference.router)
     app.include_router(complaints.router)

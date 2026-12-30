@@ -280,7 +280,12 @@ def test_celery_app_configuration() -> None:
 def test_beat_schedule_matches_spec() -> None:
     app = fresh_app()
     schedule = app.conf.beat_schedule
-    assert set(schedule) == {"outbox-sweeper", "promise-watchtower", "retention-purge"}
+    assert set(schedule) == {
+        "outbox-sweeper",
+        "promise-watchtower",
+        "escalation-checker",
+        "retention-purge",
+    }
     assert schedule["outbox-sweeper"]["task"] == "workers.sweep_outbox"
     assert schedule["outbox-sweeper"]["schedule"] == 10.0
     assert schedule["promise-watchtower"]["task"] == "workers.check_promises"

@@ -28,10 +28,12 @@ from app.db.models import (
     Complaint,
     ComplaintEvent,
     Department,
+    EscalationEvent,
     Feedback,
     Promise,
 )
 from app.domain.audit import append_event
+from app.domain.escalation import trigger_escalation
 from app.domain.masking import mask_text
 from app.domain.promises import settle_promise
 from app.domain.routing import change_status
@@ -42,7 +44,7 @@ router = APIRouter(prefix="/v1", tags=["complaints"])
 TIMELINE_LIMIT = 10
 REOPEN_WINDOW = timedelta(days=14)
 CLOSED_STATUSES = (Status.CLOSED.value, Status.REJECTED.value)
-SKIPPED_ACTIONS = ("promises_created",)
+SKIPPED_ACTIONS = ("promises_created", "escalation_triggered")
 
 Db = Annotated[AsyncSession, Depends(get_db)]
 Reader = Annotated[Principal, Depends(require(Permission.READ_OWN_COMPLAINTS))]
@@ -138,6 +140,25 @@ ACTION_LABELS: dict[str, dict[str, str]] = {
 }
 
 
+ESCALATION_LABELS: dict[str, dict[str, str]] = {
+    "en": {
+        "supervisor": "Escalated to supervisor",
+        "senior": "Escalated to senior officer",
+        "human": "Human intervention required",
+    },
+    "hi": {
+        "supervisor": "पर्यवेक्षक के पास भेजा गया",
+        "senior": "वरिष्ठ अधिकारी के पास भेजा गया",
+        "human": "मानवीय हस्तक्षेप आवश्यक",
+    },
+    "mr": {
+        "supervisor": "पर्यवेक्षकाकडे पाठवले",
+        "senior": "वरिष्ठ अधिकाऱ्याकडे पाठवले",
+        "human": "मानवी हस्तक्षेप आवश्यक",
+    },
+}
+
+
 class PromiseView(BaseModel):
     kind: str
     text: str
@@ -177,6 +198,9 @@ class ComplaintDetail(BaseModel):
     promises: list[PromiseView]
     timeline: list[TimelineItem]
     sealed: bool
+    escalation_level: int
+    escalation_due_at: datetime | None
+    human_intervention_required: bool
 
 
 class ConfirmIn(BaseModel):
@@ -240,6 +264,15 @@ def _timeline_label(event: ComplaintEvent, language: str) -> str:
             return label
     actions = ACTION_LABELS[language]
     return actions.get(event.action, actions["update"])
+
+
+def _escalation_label(event: EscalationEvent, language: str) -> str:
+    labels = ESCALATION_LABELS.get(language, ESCALATION_LABELS["en"])
+    if event.level_to == 1:
+        return labels["supervisor"]
+    if event.level_to == 2:
+        return labels["senior"]
+    return labels["human"]
 
 
 def _encode_cursor(complaint: Complaint) -> str:
@@ -373,12 +406,33 @@ async def read_complaint(
             .limit(TIMELINE_LIMIT)
         )
     )
+    escalation_events = list(
+        await db.scalars(
+            select(EscalationEvent)
+            .where(EscalationEvent.complaint_id == complaint.complaint_id)
+            .order_by(EscalationEvent.created_at.desc())
+            .limit(TIMELINE_LIMIT)
+        )
+    )
     latest_event = await db.scalar(
         select(func.max(ComplaintEvent.created_at)).where(
             ComplaintEvent.complaint_id == complaint.complaint_id
         )
     )
-    last_update = max(complaint.status_changed_at, latest_event or complaint.status_changed_at)
+    latest_escalation = await db.scalar(
+        select(func.max(EscalationEvent.created_at)).where(
+            EscalationEvent.complaint_id == complaint.complaint_id
+        )
+    )
+    last_update = max(
+        complaint.status_changed_at,
+        latest_event or complaint.status_changed_at,
+        latest_escalation or complaint.status_changed_at,
+    )
+    timeline = [(event.created_at, _timeline_label(event, language)) for event in events] + [
+        (event.created_at, _escalation_label(event, language)) for event in escalation_events
+    ]
+    timeline.sort(key=lambda item: item[0], reverse=True)
     return ComplaintDetail(
         public_id=complaint.public_id,
         status=complaint.status,
@@ -393,11 +447,11 @@ async def read_complaint(
             PromiseView(kind=p.kind, text=p.text, due_at=p.due_at, status=p.status)
             for p in promises
         ],
-        timeline=[
-            TimelineItem(at=event.created_at, label=_timeline_label(event, language))
-            for event in events
-        ],
+        timeline=[TimelineItem(at=at, label=label) for at, label in timeline[:TIMELINE_LIMIT]],
         sealed=sealed,
+        escalation_level=int(complaint.escalation_level or 0),
+        escalation_due_at=complaint.escalation_due_at,
+        human_intervention_required=bool(complaint.human_intervention_required),
     )
 
 
@@ -487,6 +541,12 @@ async def confirm_resolution(
             Status.ESCALATED,
             Actor.SYSTEM,
             detail={"reason": "citizen_dispute"},
+        )
+        await trigger_escalation(
+            db,
+            complaint,
+            "dispute",
+            now_key=f"dispute:{complaint.complaint_id}:{complaint.reopened_count}",
         )
         new_status, escalated = Status.REOPENED.value, True
 

@@ -20,6 +20,7 @@ from app.db.models import (
     Category,
     Complaint,
     Department,
+    EscalationAssignment,
     HistoricalDetail,
     IngestJob,
     Promise,
@@ -208,7 +209,7 @@ async def test_seed_loads_reference_demo_officers_and_layer(
     assert report.categories_rejected == 0
     assert report.history_ok == 2
     assert report.history_rejected == 0
-    assert report.demo_officers == 2
+    assert report.demo_officers == 6
     assert report.burst_complaints == 11
     assert report.near_deadline_cases == 3
     assert report.multilingual_cases == 2
@@ -225,7 +226,11 @@ async def test_seed_loads_reference_demo_officers_and_layer(
     )
     assert [officer.name for officer in officers] == [
         "Public Works - Duty Officer (Demo)",
+        "Public Works - Senior Officer (Demo)",
+        "Public Works - Supervisor (Demo)",
         "Water Supply - Duty Officer (Demo)",
+        "Water Supply - Senior Officer (Demo)",
+        "Water Supply - Supervisor (Demo)",
     ]
     assert all(officer.role == "officer" and officer.active == 1 for officer in officers)
     officer_ids = [officer.staff_id for officer in officers]
@@ -235,9 +240,30 @@ async def test_seed_loads_reference_demo_officers_and_layer(
             select(StaffDepartment).where(StaffDepartment.staff_id.in_(officer_ids))
         )
     }
-    assert links == {(officers[0].staff_id, "TD-D1"), (officers[1].staff_id, "TD-D2")}
+    td_departments = [
+        "TD-D1" if o.name is not None and o.name.startswith("Public Works") else "TD-D2"
+        for o in officers
+    ]
+    assert links == {
+        (o.staff_id, department) for o, department in zip(officers, td_departments, strict=True)
+    }
     assert await pick_officer(db, "TD-D1", officers[0].name) == officers[0].staff_id
-    assert await pick_officer(db, "TD-D2", officers[1].name) == officers[1].staff_id
+    assert await pick_officer(db, "TD-D2", officers[3].name) == officers[3].staff_id
+    assignments = list(
+        await db.scalars(
+            select(EscalationAssignment).order_by(
+                EscalationAssignment.department_id, EscalationAssignment.level
+            )
+        )
+    )
+    assert [(row.department_id, row.level, row.staff_id) for row in assignments] == [
+        ("TD-D1", 0, officers[0].staff_id),
+        ("TD-D1", 1, officers[2].staff_id),
+        ("TD-D1", 2, officers[1].staff_id),
+        ("TD-D2", 0, officers[3].staff_id),
+        ("TD-D2", 1, officers[5].staff_id),
+        ("TD-D2", 2, officers[4].staff_id),
+    ]
 
     closed = await db.get(Complaint, "TD-H2")
     assert closed is not None
@@ -351,7 +377,7 @@ async def test_reset_restores_demo_layer(
         await db.scalar(
             select(func.count()).select_from(StaffUser).where(StaffUser.synthetic_demo.is_(True))
         )
-        == 2
+        == 6
     )
 
 

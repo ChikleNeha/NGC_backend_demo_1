@@ -9,6 +9,7 @@ from app.db.models.complaint import (
     StatusTransition,
     WorkOrder,
 )
+from app.db.models.escalation import EscalationAssignment, EscalationEvent
 from app.db.models.identity import (
     AuthSession,
     Citizen,
@@ -31,6 +32,8 @@ from app.db.models.policy import (
 from app.db.models.reference import Category, Department
 from app.db.models.security import SecurityFlag
 from app.db.models.shared import AutomationTrigger, DemoClock
+from app.db.models.task_dependencies import TaskDependency
+from app.db.models.task_transfers import TaskTransfer
 
 __all__ = [
     "AuthSession",
@@ -41,6 +44,8 @@ __all__ = [
     "ComplaintEvent",
     "DemoClock",
     "Department",
+    "EscalationAssignment",
+    "EscalationEvent",
     "Feedback",
     "FieldAnswer",
     "HistoricalDetail",
@@ -64,5 +69,7 @@ __all__ = [
     "StaffInvitation",
     "StaffUser",
     "StatusTransition",
+    "TaskDependency",
+    "TaskTransfer",
     "WorkOrder",
 ]

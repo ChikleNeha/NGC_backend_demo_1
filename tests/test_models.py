@@ -36,6 +36,10 @@ def test_only_expected_tables_are_registered() -> None:
         "policy_fields",
         "information_requests",
         "field_answers",
+        "escalation_assignments",
+        "escalation_events",
+        "task_dependencies",
+        "task_transfers",
     }
 
 

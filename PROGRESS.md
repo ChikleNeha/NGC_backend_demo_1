@@ -393,7 +393,62 @@ file and ask owner before changing route timeouts, embedding model, or adding pr
   through seed_demo
 - tests/test_ext1_policy.py; updated tests/test_models.py expected table set
 
-## Key files (Ext1 Slice 1B/1C)
+## Ext7: Reopening and escalation ladder - addendum A5 ✅ COMPLETE
+
+- Migration `0014_escalation.py` (revision `0014`, down_revision `0013`): creates
+  `escalation_assignments` (department_id, level, staff_id), `escalation_events`
+  (event_id, complaint_id, trigger_type, trigger_key, level_from, level_to,
+  owner_staff_id, due_at, detail_json, created_at), and complaint columns
+  `escalation_level` (smallint, default 0), `escalation_due_at` (timestamptz),
+  `human_intervention_required` (boolean, default false). **Applied via `alembic upgrade head`.**
+- `app/domain/escalation.py`: core escalation logic with
+  `trigger_escalation(db, complaint, trigger_type, *, now_key)` in one transaction
+  using `claim_trigger`; skips if trigger already processed or complaint closed/rejected;
+  determines effective escalation hours from complaint's policy version (null → `24|12`,
+  V4 `12|6` applies to later triggers only); advances one level (0→1→2), sets
+  `human_intervention_required=true` at top level; writes `escalation_events`, audit
+  events, and outbox notifications via deterministic `stable_ulid` ids; row locking for
+  concurrency idempotency.
+- `app/api/admin_escalation.py`: GET/PUT `/v1/admin/escalation_assignments` and
+  `/v1/admin/escalation_assignments/{department_id}/{level}` (admin + step up,
+  validate active staff and level 0..2); 409 missing department/staff, 422 inactive staff.
+- Mounted in `app/main.py`; `app/workers/tasks.py` adds `check_escalations` task;
+  `app/workers/celery_config.py` adds `escalation-checker` beat schedule every 300s.
+- `app/domain/notifications.py`: new templates/topics:
+  `notification.complaint_escalated`, `notification.escalation_owner`,
+  `admin_alert.escalation_human_intervention`, `admin_alert.escalation_assignment_missing`.
+- `app/domain/demo.py`: seed creates synthetic_demo escalation assignments (levels 0/1/2)
+  for active snapshot departments; reset clears escalation tables.
+- `tests/test_ext7_escalation.py`: targeted tests covering dispute reopen+escalate,
+  ladder advancement (0→1→2→human flag), V4 12|6 vs default 24|12 hours, SLA miss
+  idempotency, promise miss does not escalate, closed/rejected non-escalation,
+  timeline preservation, and admin endpoint permissions/production-safe behavior.
+- **Validation:** `uv run ruff check .` PASSED, `uv run ruff format --check .` PASSED,
+  `uv run mypy app/` SUCCESS (no issues in 90 source files).
+- No new login roles or guard-table transitions; reuse existing reopen/system-escalate
+  behavior.
+
+## Key files (Ext7)
+- migrations/versions/0014_escalation.py
+- app/db/models/escalation.py, app/db/models/complaint.py, app/db/models/__init__.py
+- app/domain/escalation.py
+- app/api/admin_escalation.py (mounted in app/main.py)
+- app/domain/notifications.py
+- app/domain/demo.py
+- tests/test_ext7_escalation.py
+- tests/test_models.py (updated expected table set)
+
+### Key files (Ext1 Slice 1B/1C)
+- migrations/versions/0014_escalation.py
+- app/db/models/escalation.py, app/db/models/complaint.py, app/db/models/__init__.py
+- app/domain/escalation.py
+- app/api/admin_escalation.py (mounted in app/main.py)
+- app/domain/notifications.py
+- app/domain/demo.py
+- tests/test_ext7_escalation.py
+- tests/test_models.py (updated expected table set)
+
+### Key files (Ext1 Slice 1B/1C)
 - app/domain/policy.py (field validation, encrypted field answers, effective resolver,
   open-case re-evaluation, apply_snapshot re-evaluation wiring)
 - app/domain/promises.py (supersede pending resolution, append chained resolution promise)

@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Float,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    SmallInteger,
     Text,
     UniqueConstraint,
     func,
@@ -115,6 +117,9 @@ class Complaint(Base):
     policy_version_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("policy_versions.policy_version_id"), index=True
     )
+    escalation_level: Mapped[int] = mapped_column(SmallInteger, server_default=text("0"))
+    escalation_due_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    human_intervention_required: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 class ComplaintEvent(Base):
@@ -224,10 +229,17 @@ class WorkOrder(Base):
         UniqueConstraint(
             "complaint_id", "policy_version_id", name="uq_work_orders_complaint_policy"
         ),
+        UniqueConstraint("task_key", name="uq_work_orders_task_key"),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
-    complaint_id: Mapped[str] = mapped_column(
+    task_key: Mapped[str | None] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    due_at: Mapped[datetime | None] = mapped_column(TIMESTAMP, index=True)
+    last_progress_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    is_required: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    loop_blocked: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    complaint_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("complaints.complaint_id"), index=True
     )
     department_id: Mapped[str] = mapped_column(

@@ -31,6 +31,10 @@ from app.domain.audit import Detail, append_event
 TOPIC_SUBMITTED = "notification.complaint_submitted"
 TOPIC_PROMISE_BROKEN = "notification.promise_broken"
 TOPIC_INFORMATION_REQUEST = "notification.information_request"
+TOPIC_ESCALATED_CITIZEN = "notification.complaint_escalated"
+TOPIC_ESCALATION_OWNER = "notification.escalation_owner"
+TOPIC_ADMIN_ESCALATION_HUMAN = "admin_alert.escalation_human_intervention"
+TOPIC_ADMIN_ESCALATION_ASSIGNMENT = "admin_alert.escalation_assignment_missing"
 TOPIC_DEPARTMENT_REASSIGNED = "department.reassigned"
 TOPIC_OUTBOX_DEAD = "admin_alert.outbox_dead"
 
@@ -49,6 +53,11 @@ CITIZEN_TEMPLATES: dict[str, dict[str, str]] = {
         "en": "Complaint {public_id} needs more information. Sign in to respond.",
         "mr": "तक्रार {public_id} साठी अधिक माहिती आवश्यक आहे. उत्तर देण्यासाठी साइन इन करा.",
         "hi": "शिकायत {public_id} के लिए अधिक जानकारी चाहिए। उत्तर देने के लिए साइन इन करें।",
+    },
+    "complaint_escalated": {
+        "en": "Complaint {public_id} has been escalated for review. Sign in to see updates.",
+        "mr": "तक्रार {public_id} वरिष्ठ पुनरावलोकनासाठी पाठवली आहे. अपडेट पाहण्यासाठी साइन इन करा.",
+        "hi": "शिकायत {public_id} समीक्षा के लिए उच्च स्तर पर भेजी गई है। अपडेट देखने के लिए साइन इन करें।",
     },
 }
 
@@ -77,6 +86,17 @@ STAFF_TEMPLATES: dict[str, str] = {
     "admin_alert.promise_broken": (
         "Admin alert: a promise on complaint {reference} was missed and could not be escalated"
         " automatically. Sign in to review."
+    ),
+    TOPIC_ADMIN_ESCALATION_HUMAN: (
+        "Admin alert: complaint {reference} requires human intervention after escalation."
+        " Sign in to review."
+    ),
+    TOPIC_ADMIN_ESCALATION_ASSIGNMENT: (
+        "Admin alert: complaint {reference} has no escalation assignment for the required level."
+        " Sign in to review."
+    ),
+    TOPIC_ESCALATION_OWNER: (
+        "Complaint {reference} has been escalated to you. Sign in to review it."
     ),
     TOPIC_OUTBOX_DEAD: (
         "Admin alert: queued event {outbox_id} for topic {topic} could not be delivered."
@@ -282,6 +302,37 @@ async def _notify_department(db: AsyncSession, row: Outbox, *, sender: Notificat
     )
 
 
+async def _notify_escalation_owner(
+    db: AsyncSession, row: Outbox, *, sender: NotificationSender
+) -> int:
+    owner_id = row.payload.get("owner_staff_id")
+    if not isinstance(owner_id, str):
+        return 0
+    reference = "-"
+    complaint_id = row.payload.get("complaint_id")
+    if isinstance(complaint_id, str):
+        complaint = await db.get(Complaint, complaint_id)
+        if complaint is not None:
+            reference = complaint.public_id
+    body = render_staff(
+        TOPIC_ESCALATION_OWNER,
+        reference=reference,
+        outbox_id=row.id,
+        topic=row.topic,
+    )
+    planned = [PlannedNotification(recipient_id=owner_id, language="en", discreet=0, body=body)]
+    return await _deliver(
+        db,
+        outbox_id=row.id,
+        recipient_type="staff",
+        channel="email",
+        template_key=TOPIC_ESCALATION_OWNER,
+        complaint_id=complaint_id if isinstance(complaint_id, str) else None,
+        planned=planned,
+        sender=sender,
+    )
+
+
 def _detail_of(payload: Mapping[str, Any]) -> dict[str, str | int | bool | None]:
     return {k: v for k, v in payload.items() if isinstance(v, str | int | bool) or v is None}
 
@@ -378,6 +429,10 @@ async def handle_outbox_topic(
         return await _notify_citizen(db, row, template_key="promise_broken", sender=adapter)
     if row.topic == TOPIC_INFORMATION_REQUEST:
         return await _notify_citizen(db, row, template_key="information_request", sender=adapter)
+    if row.topic == TOPIC_ESCALATED_CITIZEN:
+        return await _notify_citizen(db, row, template_key="complaint_escalated", sender=adapter)
+    if row.topic == TOPIC_ESCALATION_OWNER:
+        return await _notify_escalation_owner(db, row, sender=adapter)
     if row.topic == TOPIC_DEPARTMENT_REASSIGNED:
         return await _notify_department(db, row, sender=adapter)
     raise UnhandledTopicError(row.topic)

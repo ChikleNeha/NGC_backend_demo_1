@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AppError, ErrorCode
@@ -21,15 +21,20 @@ from app.config import Environment, Settings
 from app.db.models import (
     Category,
     Complaint,
+    EscalationAssignment,
     IngestJob,
+    PolicyDepartment,
     StaffDepartment,
     StaffUser,
+    TaskDependency,
+    WorkOrder,
 )
 from app.domain.ingest import SYNTHETIC_ORIGIN, IngestKind, ingest_csv
 from app.domain.masking import mask_text
 from app.domain.policy import apply_snapshot, parse_snapshot
 from app.domain.promises import create_promises
 from app.domain.state_machine import Status
+from app.domain.work_orders import create_work_order
 
 DEMO_PREFIX = "DEMO-"
 BURST_SIZES = (4, 4, 3)
@@ -195,6 +200,127 @@ async def _seed_demo_officers(
 
     await db.flush()
     return officers
+
+
+async def _ensure_demo_staff(
+    db: AsyncSession,
+    cipher: FieldCipher,
+    settings: Settings,
+    *,
+    staff_id: str,
+    name: str,
+    email: str,
+    department_id: str,
+) -> str:
+    hashed = email_hash(settings.phone_pepper, email)
+    staff = await db.scalar(
+        select(StaffUser).where((StaffUser.staff_id == staff_id) | (StaffUser.email_hash == hashed))
+    )
+    if staff is None:
+        sealed = cipher.encrypt(email, email_context(staff_id))
+        staff = StaffUser(
+            staff_id=staff_id,
+            email_hash=hashed,
+            email_enc=sealed.blob,
+            email_key_id=sealed.key_id,
+            name=name,
+            role="officer",
+            active=1,
+            synthetic_demo=True,
+        )
+        db.add(staff)
+        await db.flush()
+    else:
+        staff_id = staff.staff_id
+        staff.name = name
+        staff.synthetic_demo = True
+    linked = await db.scalar(
+        select(StaffDepartment.department_id).where(
+            StaffDepartment.staff_id == staff_id,
+            StaffDepartment.department_id == department_id,
+        )
+    )
+    if linked is None:
+        db.add(StaffDepartment(staff_id=staff_id, department_id=department_id))
+    await db.flush()
+    return staff_id
+
+
+async def _seed_escalation_assignments(
+    db: AsyncSession,
+    cipher: FieldCipher,
+    settings: Settings,
+    policy_version_id: str,
+    duty_officers: dict[str, str],
+) -> None:
+    """Seed level 0/1/2 assignments for every department in the active snapshot."""
+    departments = list(
+        await db.scalars(
+            select(PolicyDepartment)
+            .where(PolicyDepartment.policy_version_id == policy_version_id)
+            .order_by(PolicyDepartment.department_id)
+        )
+    )
+    duty_ids = set(duty_officers.values())
+    for department in departments:
+        department_id = department.department_id
+        if (
+            await db.scalar(
+                select(EscalationAssignment).where(
+                    EscalationAssignment.department_id == department_id,
+                    EscalationAssignment.level == 0,
+                )
+            )
+            is None
+        ):
+            linked = list(
+                await db.scalars(
+                    select(StaffDepartment.staff_id)
+                    .where(StaffDepartment.department_id == department_id)
+                    .order_by(StaffDepartment.staff_id)
+                )
+            )
+            duty = next((staff_id for staff_id in linked if staff_id in duty_ids), None)
+            if duty is None:
+                digest = hashlib.sha256(f"DUTY:{department_id}".encode()).hexdigest()[:16].upper()
+                duty = await _ensure_demo_staff(
+                    db,
+                    cipher,
+                    settings,
+                    staff_id=f"{DEMO_PREFIX}DUTY-{digest}",
+                    name=f"{department.department_name} - Duty Officer (Demo)",
+                    email=f"demo-duty-{digest.lower()}@example.invalid",
+                    department_id=department_id,
+                )
+            db.add(EscalationAssignment(department_id=department_id, level=0, staff_id=duty))
+        for level, label, prefix in (
+            (1, "Supervisor", "SUPERVISOR"),
+            (2, "Senior Officer", "SENIOR"),
+        ):
+            if (
+                await db.scalar(
+                    select(EscalationAssignment).where(
+                        EscalationAssignment.department_id == department_id,
+                        EscalationAssignment.level == level,
+                    )
+                )
+                is not None
+            ):
+                continue
+            digest = hashlib.sha256(f"{prefix}:{department_id}".encode()).hexdigest()[:16].upper()
+            staff_id = await _ensure_demo_staff(
+                db,
+                cipher,
+                settings,
+                staff_id=f"{DEMO_PREFIX}{prefix}-{digest}",
+                name=f"{department.department_name} - {label} (Demo)",
+                email=f"demo-{prefix.lower()}-{digest.lower()}@example.invalid",
+                department_id=department_id,
+            )
+            db.add(
+                EscalationAssignment(department_id=department_id, level=level, staff_id=staff_id)
+            )
+    await db.flush()
 
 
 async def _places(db: AsyncSession) -> list[tuple[str, str]]:
@@ -472,6 +598,7 @@ async def seed_demo(
     policy_version_id = await _seed_policy_v1(db, files, cipher)
     shift = await _rebase_history(db, moment)
     officers = await _seed_demo_officers(db, cipher, settings)
+    await _seed_escalation_assignments(db, cipher, settings, policy_version_id, officers)
     categories = list(await db.scalars(select(Category).order_by(Category.category_id)))
     if not categories:
         raise AppError(ErrorCode.VALIDATION_ERROR, "No categories were loaded from the CSV.")
@@ -485,6 +612,54 @@ async def seed_demo(
     )
     await db.flush()
 
+    # Seed demo work orders tied to departments that are actually loaded
+    # (the dataset in use may not be the full production directory).
+    loaded_departments = sorted(
+        {c.responsible_department_id for c in categories if c.responsible_department_id}
+    )
+    if loaded_departments:
+        first = loaded_departments[0]
+        last = loaded_departments[-1]
+        for key, department_id in (
+            ("repair_pipe", last),
+            ("inspect_light", first),
+            ("repair_road", first),
+        ):
+            if await db.scalar(select(WorkOrder.id).where(WorkOrder.task_key == key)) is not None:
+                continue
+            await create_work_order(
+                db,
+                title=key,
+                task_key=key,
+                due_at=None,
+                is_required=True,
+                complaint_id=None,
+                department_id=department_id,
+                assignee_staff_id=None,
+                policy_version_id=None,
+                status="open",
+            )
+    else:
+        await db.flush()
+
+    # Set up task dependency: repair_road depends on repair_pipe
+    if (
+        await db.scalar(
+            select(TaskDependency.task_id).where(
+                TaskDependency.task_id == "repair_road",
+                TaskDependency.depends_on_task_id == "repair_pipe",
+            )
+        )
+        is None
+    ):
+        await db.execute(
+            TaskDependency.__table__.insert().values(
+                task_id="repair_road",
+                depends_on_task_id="repair_pipe",
+            )
+        )
+    await db.flush()
+
     return SeedReport(
         departments_ok=jobs[IngestKind.DEPARTMENTS].rows_ok,
         departments_rejected=jobs[IngestKind.DEPARTMENTS].rows_rejected,
@@ -492,7 +667,14 @@ async def seed_demo(
         categories_rejected=jobs[IngestKind.CATEGORIES].rows_rejected,
         history_ok=jobs[IngestKind.HISTORY].rows_ok,
         history_rejected=jobs[IngestKind.HISTORY].rows_rejected,
-        demo_officers=len(officers),
+        demo_officers=int(
+            await db.scalar(
+                select(func.count())
+                .select_from(StaffUser)
+                .where(StaffUser.synthetic_demo.is_(True))
+            )
+            or 0
+        ),
         burst_complaints=bursts,
         near_deadline_cases=near,
         multilingual_cases=multilingual,
@@ -515,7 +697,8 @@ async def reset_demo(
             "TRUNCATE TABLE complaints, complaint_events, promises, historical_details,"
             " review_items, feedback, work_orders, notifications, outbox,"
             " intake_sessions, ingest_jobs, idempotency_keys,"
-            " policy_versions, information_requests, field_answers CASCADE"
+            " policy_versions, information_requests, field_answers,"
+            " escalation_events, escalation_assignments, automation_triggers CASCADE"
         )
     )
     await db.execute(delete(StaffUser).where(StaffUser.synthetic_demo.is_(True)))

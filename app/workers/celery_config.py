@@ -11,6 +11,7 @@ from app.config import get_settings
 
 OUTBOX_SWEEP_SECONDS = 10.0
 WATCHTOWER_SECONDS = 300.0
+ESCALATION_SECONDS = 300.0
 
 broker_url = get_settings().redis_broker_url.get_secret_value()
 result_backend = None
@@ -57,6 +58,11 @@ beat_schedule = {
     "promise-watchtower": {
         "task": "workers.check_promises",
         "schedule": WATCHTOWER_SECONDS,
+        "options": {"queue": "default"},
+    },
+    "escalation-checker": {
+        "task": "workers.check_escalations",
+        "schedule": ESCALATION_SECONDS,
         "options": {"queue": "default"},
     },
     "retention-purge": {
