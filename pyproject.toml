@@ -6,16 +6,23 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.13,<2",
     "asyncpg>=0.30,<1",
+    "celery[redis]>=5.4,<6",
     "cryptography>=51.0.1",
     "fastapi>=0.115,<1",
     "gunicorn>=23",
+    "httpx>=0.27,<1",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.7,<3",
+    "pyyaml>=6.0,<7",
     "redis>=5.2,<8",
     "sqlalchemy[asyncio]>=2.0,<3",
     "structlog>=24.4",
     "uvicorn>=0.32,<1",
     "uvicorn-worker>=0.2,<1",
+    "numpy>=2.0,<3",
+    "opencv-python-headless>=4.10,<6",
+    "pillow>=11,<14",
+    "python-multipart>=0.0.9,<1",
 ]
 
 [dependency-groups]
@@ -50,9 +57,35 @@ strict = true
 plugins = ["pydantic.mypy"]
 files = ["app", "tests"]
 
+[[tool.mypy.overrides]]
+module = ["celery", "celery.*", "kombu", "kombu.*", "yaml"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Kombu's Queue is untyped and only implicitly re-exported from the package root.
+module = ["app.workers.celery_config"]
+disable_error_code = ["attr-defined", "no-untyped-call"]
+
+[[tool.mypy.overrides]]
+module = ["app.domain.work_orders"]
+disable_error_code = ["attr-defined"]
+
+[[tool.mypy.overrides]]
+module = ["app.api.staff_work_orders"]
+disable_error_code = ["attr-defined"]
+
+[[tool.mypy.overrides]]
+module = ["app.domain.demo"]
+disable_error_code = ["attr-defined"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "--strict-markers --strict-config"
+# Live provider tests are opt-in (uv run pytest -m live_llm). Short tracebacks omit
+# local variables so live-test failures cannot print request headers.
+addopts = "--strict-markers --strict-config --tb=short -m 'not live_llm'"
+markers = [
+    "live_llm: opt-in live provider tests; skipped without a provider key",
+    "integration: opt-in integration tests that require a model backend (moondream/llava/qwen)",
+]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"

@@ -40,6 +40,7 @@ def make_settings(database_url: str = DEAD_DATABASE, redis_url: str = DEAD_REDIS
             "staff_email_domains": "test.local",
             "sms_adapter": "noop",
             "smtp_url": "smtp://localhost:1025",
+            "smtp_from_email": "no-reply@test.local",
         }
     )
 

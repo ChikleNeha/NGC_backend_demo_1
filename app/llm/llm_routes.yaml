@@ -1,0 +1,83 @@
+# Route policy from spec 7.2. Model ids are NOT stored here; they come from env only.
+routes:
+  intent:
+    tier: fast
+    max_input_tokens: 2000
+    max_output_tokens: 150
+    temperature: 0
+    timeout_ms: 6000
+  guard_classifier:
+    tier: fast
+    max_input_tokens: 1000
+    max_output_tokens: 100
+    temperature: 0
+    timeout_ms: 6000
+  slot_extraction:
+    tier: fast
+    max_input_tokens: 3000
+    max_output_tokens: 300
+    temperature: 0
+    timeout_ms: 4000
+  understand:
+    tier: fast
+    max_input_tokens: 3000
+    max_output_tokens: 400
+    temperature: 0
+    timeout_ms: 6000
+  verifier:
+    tier: fast
+    max_input_tokens: 3000
+    max_output_tokens: 200
+    temperature: 0
+    timeout_ms: 6000
+  assistant_chat:
+    tier: fast
+    max_input_tokens: 8000
+    max_output_tokens: 500
+    temperature: 0.2
+    timeout_ms: 8000
+  rerank:
+    tier: fast
+    max_input_tokens: 6000
+    max_output_tokens: 200
+    temperature: 0
+    timeout_ms: 4000
+  planner:
+    tier: standard
+    max_input_tokens: 8000
+    max_output_tokens: 500
+    temperature: 0
+    timeout_ms: 8000
+  respond_citizen:
+    tier: standard
+    max_input_tokens: 6000
+    max_output_tokens: 500
+    temperature: 0.3
+    timeout_ms: 12000
+  respond_staff:
+    tier: standard
+    max_input_tokens: 12000
+    max_output_tokens: 900
+    temperature: 0.3
+    timeout_ms: 15000
+  draft_reply:
+    tier: standard
+    max_input_tokens: 6000
+    max_output_tokens: 400
+    temperature: 0.3
+    timeout_ms: 15000
+  summarize_cluster:
+    tier: standard
+    max_input_tokens: 12000
+    max_output_tokens: 400
+    temperature: 0.2
+    timeout_ms: 20000
+  deep_review:
+    tier: deep
+    max_input_tokens: 16000
+    max_output_tokens: 1000
+    temperature: 0.1
+    timeout_ms: 30000
+  embed:
+    tier: embedding
+    timeout_ms: 10000

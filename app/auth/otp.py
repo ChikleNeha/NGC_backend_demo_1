@@ -101,15 +101,13 @@ class OtpService:
         email = email.strip().lower()
         subject = self.email_hash(email)
         headers = await self._limit_request(subject, ip, device_id)
-        domain = email.rpartition("@")[2]
-        allowed = domain in [d.lower() for d in self._settings.staff_email_domains]
         async with self._db() as db:
             staff_id = await db.scalar(
                 select(StaffUser.staff_id).where(
                     StaffUser.email_hash == subject, StaffUser.active == 1
                 )
             )
-        if not (allowed and staff_id):
+        if not staff_id:
             return OtpRequested(new_ulid(), None, headers)  # same answer as a real one
         challenge_id, code = await self._create(
             "staff", subject, "signin", STAFF_MINUTES, ip, device_id
@@ -203,8 +201,12 @@ class OtpService:
         device_id: str | None,
     ) -> tuple[str, str]:
         challenge_id = new_ulid()
+        # The fixed test code is for citizens only. Staff always get a real random
+        # code (emailed) so no account can ever sign in with 000000.
         test_mode = (
-            self._settings.otp_test_mode and self._settings.env is not Environment.PRODUCTION
+            subject_type == "citizen"
+            and self._settings.otp_test_mode
+            and self._settings.env is not Environment.PRODUCTION
         )
         code = TEST_CODE if test_mode else new_otp_code()
         async with self._db.begin() as db:

@@ -24,7 +24,6 @@ VALID = {
     "PHONE_PEPPER": SECRET,
     "FIELD_ENCRYPTION_KEYS": f"k1:{KEY}",
     "INTERNAL_TOKEN_SECRET": SECRET,
-    "STAFF_EMAIL_DOMAINS": "civic.test",
 }
 
 

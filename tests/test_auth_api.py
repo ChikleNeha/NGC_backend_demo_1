@@ -1,4 +1,8 @@
+import re
+import smtplib
 from collections.abc import AsyncIterator
+from email.message import EmailMessage
+from typing import Any, ClassVar
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -18,10 +22,45 @@ EMAIL = "admin@civic.test"
 BEARER = {"X-Session-Transport": "bearer"}
 
 
+class FakeSMTP:
+    sent: ClassVar[list[EmailMessage]] = []
+
+    def __init__(self, host: str, port: int, **kwargs: Any) -> None:
+        self.host, self.port = host, port
+
+    def __enter__(self) -> "FakeSMTP":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def starttls(self, **kwargs: Any) -> None:
+        return None
+
+    def login(self, username: str, password: str) -> None:
+        return None
+
+    def send_message(self, message: EmailMessage) -> None:
+        self.sent.append(message)
+
+
+def last_email_code() -> str:
+    found = re.search(r"Your code is (\d{6})", FakeSMTP.sent[-1].get_content())
+    assert found is not None
+    return found.group(1)
+
+
 @pytest.fixture
 async def client(
-    db: Db, auth_redis: Redis, auth_redis_url: str, migrated_url: str, auth_settings: Settings
+    db: Db,
+    auth_redis: Redis,
+    auth_redis_url: str,
+    migrated_url: str,
+    auth_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[AsyncClient]:
+    FakeSMTP.sent.clear()
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
     settings = auth_settings.model_copy(
         update={
             "database_url": SecretStr(migrated_url),
@@ -32,6 +71,7 @@ async def client(
             "otp_test_mode": True,
             "sms_adapter": "noop",
             "smtp_url": SecretStr("smtp://127.0.0.1:1"),
+            "smtp_from_email": "verified@brevo.test",
         }
     )
     app = create_app(settings)
@@ -77,7 +117,11 @@ async def staff_sign_in(
     requested = await client.post("/v1/auth/staff/otp/request", json={"email": email})
     verified = await client.post(
         "/v1/auth/staff/otp/verify",
-        json={"challenge_id": requested.json()["challenge_id"], "email": email, "code": TEST_CODE},
+        json={
+            "challenge_id": requested.json()["challenge_id"],
+            "email": email,
+            "code": last_email_code(),
+        },
         headers=headers,
     )
     assert verified.status_code == 200
@@ -86,7 +130,7 @@ async def staff_sign_in(
 
 
 def proof(challenge_id: str) -> dict[str, str]:
-    return {"challenge_id": challenge_id, "code": TEST_CODE}
+    return {"challenge_id": challenge_id, "code": last_email_code()}
 
 
 async def test_cookie_sign_in_and_logout(client: AsyncClient) -> None:

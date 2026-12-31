@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.crypto import FieldCipher, new_ulid
 from app.auth.otp import email_context
 from app.db.models import StaffDepartment, StaffUser
+from app.domain.audit import append_event
 
 
 async def lock_admin_changes(db: AsyncSession) -> None:
@@ -49,7 +50,15 @@ async def add_staff(
 async def audit(
     db: AsyncSession, action: str, actor: str, actor_id: str | None, **detail: str | None
 ) -> None:
-    """The one place staff events are recorded. Phase 3 writes complaint_events using `db`."""
+    """The one place staff events are recorded: system audit chain in complaint_events."""
+    await append_event(
+        db,
+        complaint_id=None,  # not tied to one complaint: the system chain
+        actor_type=actor.lower(),
+        actor_id=actor_id,
+        action=action,
+        detail=detail or None,
+    )
     structlog.get_logger(__name__).info(
         "audit", action=action, actor=actor, actor_id=actor_id, **detail
     )

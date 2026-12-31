@@ -39,7 +39,6 @@ def migrated_url() -> Iterator[str]:
                 "PHONE_PEPPER": "test",
                 "INTERNAL_TOKEN_SECRET": "test",
                 "FIELD_ENCRYPTION_KEYS": FIELD_KEYS,
-                "STAFF_EMAIL_DOMAINS": "civic.test",
             }
             for name, value in values.items():
                 patch.setenv(name, value)
@@ -59,6 +58,15 @@ def auth_redis_url() -> Iterator[str]:
 
 
 @pytest.fixture
+def live_llm_settings() -> Settings:
+    """Settings for opt-in live tests. Tests skip themselves when the needed key is unset."""
+    try:
+        return get_settings()
+    except Exception:
+        pytest.skip("no LLM settings configured")
+
+
+@pytest.fixture
 def auth_settings() -> Settings:
     return Settings.model_construct(
         env=Environment.LOCAL,
@@ -66,7 +74,6 @@ def auth_settings() -> Settings:
         otp_hmac_secret=SecretStr("o" * 40),
         phone_pepper=SecretStr("p" * 40),
         field_encryption_keys=SecretStr(FIELD_KEYS),
-        staff_email_domains=["civic.test"],
     )
 
 

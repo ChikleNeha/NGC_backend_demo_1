@@ -141,6 +141,11 @@ class SessionService:
             AuthSession.session_id != principal.session_id,
         )
 
+    async def invalidate_tokens(self, hashes: list[str]) -> None:
+        """Tombstone hashes revoked in a caller-owned transaction (immediate cache revocation)."""
+        if hashes:
+            await self._forget(hashes)
+
     async def list_active(self, principal: Principal) -> list[AuthSession]:
         async with self._db() as db:
             rows = await db.scalars(

@@ -12,3 +12,7 @@ __pycache__/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+
+var/
+pytest_output.txt
+m3_context.txt

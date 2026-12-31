@@ -6,7 +6,34 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin_invitations, auth, health
+from app.api import (
+    admin_audit,
+    admin_autonomy,
+    admin_demo,
+    admin_escalation,
+    admin_ingest,
+    admin_invitations,
+    admin_knowledge,
+    admin_ops,
+    admin_policy,
+    admin_promises,
+    admin_reference,
+    admin_staff,
+    assistant,
+    auth,
+    complaints,
+    health,
+    idempotency,
+    intake,
+    knowledge,
+    reference,
+    staff_assistant,
+    staff_clusters,
+    staff_complaints,
+    staff_hotspots,
+    staff_search,
+    staff_work_orders,
+)
 from app.api.deps import CSRF_HEADER, DEVICE_HEADER, AuthServices
 from app.api.errors import register_error_handlers
 from app.auth.crypto import FieldCipher
@@ -36,6 +63,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             create_redis_client(config.redis_cache_url),
         )
         db = create_session_factory(app.state.engine)
+        app.state.session_factory = db
         cache = app.state.redis_clients[1]
         limiter = RateLimiter(cache)
         app.state.auth = AuthServices(
@@ -70,6 +98,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CSRF_HEADER,
             DEVICE_HEADER,
             auth.TRANSPORT_HEADER,
+            idempotency.KEY_HEADER,
+            intake.INTAKE_HEADER,
         ],
         expose_headers=[
             TRACE_HEADER,
@@ -83,4 +113,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(admin_invitations.router)
+    app.include_router(staff_complaints.router)
+    app.include_router(staff_work_orders.router)
+    app.include_router(admin_staff.router)
+    app.include_router(admin_audit.router)
+    app.include_router(admin_ingest.router)
+    app.include_router(admin_knowledge.router)
+    app.include_router(admin_policy.router)
+    app.include_router(admin_autonomy.router)
+    app.include_router(admin_promises.router)
+    app.include_router(admin_demo.router)
+    app.include_router(admin_escalation.router)
+    app.include_router(admin_reference.router)
+    app.include_router(admin_ops.router)
+    app.include_router(intake.router)
+    app.include_router(reference.router)
+    app.include_router(complaints.router)
+    app.include_router(knowledge.router)
+    app.include_router(staff_search.router)
+    app.include_router(staff_clusters.router)
+    app.include_router(staff_hotspots.router)
+    app.include_router(assistant.router)
+    app.include_router(staff_assistant.router)
     return app

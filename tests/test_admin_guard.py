@@ -101,7 +101,7 @@ async def test_first_admin_is_created_only_once(db: Db, auth_settings: Settings)
     assert sum(isinstance(r, AppError) for r in results) == 1
 
 
-async def test_first_admin_needs_an_allowed_domain(db: Db, auth_settings: Settings) -> None:
+async def test_first_admin_accepts_any_email_domain(db: Db, auth_settings: Settings) -> None:
     cipher = FieldCipher.from_settings(auth_settings)
-    with pytest.raises(AppError):
-        await create_first_admin(db, cipher, auth_settings, "a@other.test")
+    staff_id = await create_first_admin(db, cipher, auth_settings, "A@Gmail.com")
+    assert staff_id
