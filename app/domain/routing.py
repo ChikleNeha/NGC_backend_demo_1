@@ -62,6 +62,9 @@ async def change_status(
         detail=detail,
         policy_rule=policy_rule,
     )
+    from app.domain.risk import recompute_risk
+
+    await recompute_risk(db, complaint)
 
 
 async def pick_officer(

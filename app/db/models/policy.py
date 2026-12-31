@@ -129,6 +129,32 @@ class PolicyLocalRule(Base):
     require_review: Mapped[bool] = mapped_column(Boolean)
 
 
+class PolicyAutonomy(Base):
+    """Per department/category autonomy dial attached to a policy snapshot (spec 14.3)."""
+
+    __tablename__ = "policy_autonomy"
+    __table_args__ = (
+        CheckConstraint("level BETWEEN 0 AND 2", name="ck_policy_autonomy_level"),
+        CheckConstraint("ceiling BETWEEN 0 AND 2", name="ck_policy_autonomy_ceiling"),
+        CheckConstraint("level <= ceiling", name="ck_policy_autonomy_ceiling_bound"),
+    )
+
+    policy_version_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("policy_versions.policy_version_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    department_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    category_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    level: Mapped[int] = mapped_column(Integer)
+    ceiling: Mapped[int] = mapped_column(Integer)
+    rule_id: Mapped[str] = mapped_column(Text)
+    updated_by: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+    last_evaluated_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    last_evaluated_review_id: Mapped[str | None] = mapped_column(Text)
+
+
 class PolicyField(Base):
     __tablename__ = "policy_fields"
     __table_args__ = (

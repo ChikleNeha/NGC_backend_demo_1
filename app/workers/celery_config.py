@@ -12,6 +12,8 @@ from app.config import get_settings
 OUTBOX_SWEEP_SECONDS = 10.0
 WATCHTOWER_SECONDS = 300.0
 ESCALATION_SECONDS = 300.0
+RISK_SLA_SECONDS = 3600.0
+CONFIRMATION_REMINDER_SECONDS = 3600.0
 
 broker_url = get_settings().redis_broker_url.get_secret_value()
 result_backend = None
@@ -68,6 +70,31 @@ beat_schedule = {
     "retention-purge": {
         "task": "workers.purge_retention",
         "schedule": crontab(hour=2, minute=0),
+        "options": {"queue": "low"},
+    },
+    "risk-sla-hourly": {
+        "task": "workers.compute_sla_risk",
+        "schedule": RISK_SLA_SECONDS,
+        "options": {"queue": "default"},
+    },
+    "risk-recurrence-nightly": {
+        "task": "workers.compute_recurrence_risk",
+        "schedule": crontab(hour=3, minute=0),
+        "options": {"queue": "default"},
+    },
+    "autonomy-dial-nightly": {
+        "task": "workers.evaluate_autonomy",
+        "schedule": crontab(hour=3, minute=15),
+        "options": {"queue": "default"},
+    },
+    "confirmation-reminders-hourly": {
+        "task": "workers.send_confirmation_reminders",
+        "schedule": CONFIRMATION_REMINDER_SECONDS,
+        "options": {"queue": "default"},
+    },
+    "promise-ledger-export-daily": {
+        "task": "workers.export_promise_ledger",
+        "schedule": crontab(hour=3, minute=30),
         "options": {"queue": "low"},
     },
 }

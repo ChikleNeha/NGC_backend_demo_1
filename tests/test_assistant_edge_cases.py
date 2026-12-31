@@ -879,11 +879,12 @@ def test_no_knowledge_similarity_or_cluster_tools_exposed() -> None:
         "search_knowledge",
         "find_similar_complaints",
         "search_complaints",
-        "get_cluster_summary",
-        "apply_cluster_action",
         "get_area_issue_status",
     }
     assert not (names & forbidden)
+    assert {"get_cluster_summary", "apply_cluster_action"} <= names
+    citizen_tools = {spec.name for spec in registry().for_role("citizen")}
+    assert not (citizen_tools & {"get_cluster_summary", "apply_cluster_action"})
 
 
 def test_staff_only_tools_not_exposed_to_citizens() -> None:

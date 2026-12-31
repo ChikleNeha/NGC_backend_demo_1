@@ -52,6 +52,7 @@ class StaffUser(Base):
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     is_triage: Mapped[bool] = mapped_column(Boolean, server_default=false())
     synthetic_demo: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    can_reveal_sealed: Mapped[bool] = mapped_column(Boolean, server_default=false())
 
 
 class StaffDepartment(Base):
@@ -108,6 +109,59 @@ class AuthSession(Base):
     step_up_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     transport: Mapped[str] = mapped_column(Text, server_default=text("'cookie'"))
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
+
+
+class StaffRoleRequest(Base):
+    """Dual-control request for granting or removing the admin role (spec 5.4)."""
+
+    __tablename__ = "staff_role_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "requested_role IN ('officer','admin')",
+            name="ck_staff_role_requests_role",
+        ),
+        CheckConstraint(
+            "status IN ('pending','approved','denied','expired')",
+            name="ck_staff_role_requests_status",
+        ),
+        CheckConstraint(
+            "second_approver_id IS NULL OR second_approver_id <> requested_by",
+            name="ck_staff_role_requests_distinct_approver",
+        ),
+        CheckConstraint(
+            "status <> 'approved' OR second_approver_id IS NOT NULL",
+            name="ck_staff_role_requests_approved_approver",
+        ),
+        CheckConstraint(
+            "target_staff_id <> requested_by",
+            name="ck_staff_role_requests_not_self",
+        ),
+        CheckConstraint(
+            "requested_active IS NULL OR requested_role = 'admin'",
+            name="ck_staff_role_requests_active_admin",
+        ),
+        Index("ix_staff_role_requests_target_status", "target_staff_id", "status"),
+        Index("ix_staff_role_requests_status_expires", "status", "expires_at"),
+    )
+
+    request_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    target_staff_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("staff_users.staff_id"), nullable=False
+    )
+    requested_by: Mapped[str] = mapped_column(
+        Text, ForeignKey("staff_users.staff_id"), nullable=False
+    )
+    requested_role: Mapped[str] = mapped_column(Text, nullable=False)
+    requested_active: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
+    second_approver_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("staff_users.staff_id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP, nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP, nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(TIMESTAMP, nullable=True)
 
 
 class StaffInvitation(Base):

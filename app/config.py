@@ -125,8 +125,15 @@ class Settings(BaseSettings):
     contrast_max: float = 0.9
     blur_laplacian_variance_threshold: float = 100.0
 
+    # Closure verifier and Fix Watcher (Phase 7 Slice C, spec 14.5)
+    closure_evidence_required_categories: CsvList = []
+    confirmation_reminder_days: CsvList = ["3", "7"]
+    fix_watcher_window_days: int = 30
+
     # Knowledge document storage (local content-addressed fallback when S3 is absent)
     knowledge_storage_dir: str = "var/knowledge"
+    # Daily promise ledger head hash export (disabled/noop when unset)
+    promise_ledger_export_path: str | None = None
 
     # Storage
     s3_endpoint: str | None = None
@@ -162,6 +169,8 @@ class Settings(BaseSettings):
         "llm_provider_order",
         "embed_provider_order",
         "otp_allowed_prefixes",
+        "closure_evidence_required_categories",
+        "confirmation_reminder_days",
         mode="before",
     )
     @classmethod

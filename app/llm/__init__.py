@@ -6,7 +6,13 @@ from app.llm.breaker import (
     default_breaker,
     reset_breaker_memory,
 )
-from app.llm.budgets import BudgetDecision, BudgetManager, default_budgets, reset_budget_memory
+from app.llm.budgets import (
+    BudgetDecision,
+    BudgetManager,
+    BudgetStatus,
+    default_budgets,
+    reset_budget_memory,
+)
 from app.llm.degraded import (
     DegradedSignal,
     DegradedStore,
@@ -38,6 +44,7 @@ __all__ = [
     "BudgetDecision",
     "BudgetExceeded",
     "BudgetManager",
+    "BudgetStatus",
     "ChatMessage",
     "CircuitBreaker",
     "ContentBlocked",

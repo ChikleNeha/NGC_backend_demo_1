@@ -36,9 +36,15 @@ TOPIC_ESCALATION_OWNER = "notification.escalation_owner"
 TOPIC_ADMIN_ESCALATION_HUMAN = "admin_alert.escalation_human_intervention"
 TOPIC_ADMIN_ESCALATION_ASSIGNMENT = "admin_alert.escalation_assignment_missing"
 TOPIC_DEPARTMENT_REASSIGNED = "department.reassigned"
+TOPIC_SLA_BREACH_RISK = "notification.sla_breach_risk"
 TOPIC_TASK_LOOP_OWNER = "notification.task_loop_owner"
 TOPIC_ADMIN_TASK_LOOP_SENIOR = "admin_alert.task_loop_senior_missing"
 TOPIC_OUTBOX_DEAD = "admin_alert.outbox_dead"
+TOPIC_CONFIRMATION_REMINDER = "notification.confirmation_reminder"
+TOPIC_FIX_WATCH_RECURRENCE = "notification.fix_watch_recurrence"
+TOPIC_STAFF_REPLY = "notification.staff_reply"
+TOPIC_STAFF_ROLE_CHANGED = "notification.staff_role_changed"
+TOPIC_STAFF_ACTIVATION_CHANGED = "notification.staff_activation_changed"
 
 CITIZEN_TEMPLATES: dict[str, dict[str, str]] = {
     "complaint_submitted": {
@@ -61,6 +67,16 @@ CITIZEN_TEMPLATES: dict[str, dict[str, str]] = {
         "mr": "तक्रार {public_id} वरिष्ठ पुनरावलोकनासाठी पाठवली आहे. अपडेट पाहण्यासाठी साइन इन करा.",
         "hi": "शिकायत {public_id} समीक्षा के लिए उच्च स्तर पर भेजी गई है। अपडेट देखने के लिए साइन इन करें।",
     },
+    "confirmation_reminder": {
+        "en": "Is complaint {public_id} fixed? Sign in to confirm.",
+        "mr": "तक्रार {public_id} दुरुस्त झाली आहे का? पुष्टी करण्यासाठी साइन इन करा.",
+        "hi": "क्या शिकायत {public_id} ठीक हो गई? पुष्टि के लिए साइन इन करें।",
+    },
+    "staff_reply": {
+        "en": "The department replied to complaint {public_id}. Sign in to read it.",
+        "mr": "विभागाने तक्रार {public_id} वर उत्तर दिले आहे. ते वाचण्यासाठी साइन इन करा.",
+        "hi": "विभाग ने शिकायत {public_id} का उत्तर दिया है। उसे पढ़ने के लिए साइन इन करें।",
+    },
 }
 
 # Discreet messages say only the complaint number and ask the citizen to sign in.
@@ -73,6 +89,9 @@ DISCREET_TEMPLATES: dict[str, str] = {
 STAFF_TEMPLATES: dict[str, str] = {
     TOPIC_DEPARTMENT_REASSIGNED: (
         "Complaint {reference} has been moved to your department. Sign in to view it."
+    ),
+    TOPIC_SLA_BREACH_RISK: (
+        "Complaint {reference} is at high risk of missing its deadline. Sign in to review it."
     ),
     "admin_alert.no_officer": (
         "Admin alert: complaint {reference} has no available officer. Sign in to review."
@@ -107,6 +126,10 @@ STAFF_TEMPLATES: dict[str, str] = {
         "Admin alert: queued event {outbox_id} for topic {topic} could not be delivered."
         " Sign in to review."
     ),
+    TOPIC_FIX_WATCH_RECURRENCE: (
+        "Recurrence risk: complaint {reference} matches an earlier closed complaint in the"
+        " same category and locality. Sign in to review it."
+    ),
     TOPIC_TASK_LOOP_OWNER: (
         "A task on complaint {reference} was blocked from looping and assigned to you."
         " Sign in to review it."
@@ -114,6 +137,12 @@ STAFF_TEMPLATES: dict[str, str] = {
     TOPIC_ADMIN_TASK_LOOP_SENIOR: (
         "Admin alert: a blocked task loop on complaint {reference} had no senior officer"
         " assignment; an active officer was assigned. Sign in to review."
+    ),
+    TOPIC_STAFF_ROLE_CHANGED: (
+        "Staff account {reference} had a role change. Sign in to review the audit log."
+    ),
+    TOPIC_STAFF_ACTIVATION_CHANGED: (
+        "Staff account {reference} had an activation change. Sign in to review the audit log."
     ),
 }
 
@@ -315,6 +344,52 @@ async def _notify_department(db: AsyncSession, row: Outbox, *, sender: Notificat
     )
 
 
+async def _notify_department_sla_risk(
+    db: AsyncSession, row: Outbox, *, sender: NotificationSender
+) -> int:
+    department_id = row.payload.get("department_id")
+    if not isinstance(department_id, str):
+        raise ValueError("outbox payload has no department_id")
+    reference = "-"
+    complaint_id = row.payload.get("complaint_id")
+    if isinstance(complaint_id, str):
+        complaint = await db.get(Complaint, complaint_id)
+        if complaint is not None:
+            reference = complaint.public_id
+    officers = list(
+        await db.scalars(
+            select(StaffUser.staff_id)
+            .join(StaffDepartment, StaffDepartment.staff_id == StaffUser.staff_id)
+            .where(
+                StaffDepartment.department_id == department_id,
+                StaffUser.role == "officer",
+                StaffUser.active == 1,
+            )
+            .order_by(StaffUser.staff_id)
+        )
+    )
+    body = render_staff(
+        TOPIC_SLA_BREACH_RISK,
+        reference=reference,
+        outbox_id=row.id,
+        topic=row.topic,
+    )
+    planned = [
+        PlannedNotification(recipient_id=officer, language="en", discreet=0, body=body)
+        for officer in officers
+    ]
+    return await _deliver(
+        db,
+        outbox_id=row.id,
+        recipient_type="staff",
+        channel="email",
+        template_key=TOPIC_SLA_BREACH_RISK,
+        complaint_id=complaint_id if isinstance(complaint_id, str) else None,
+        planned=planned,
+        sender=sender,
+    )
+
+
 async def _notify_escalation_owner(
     db: AsyncSession, row: Outbox, *, sender: NotificationSender
 ) -> int:
@@ -346,6 +421,50 @@ async def _notify_escalation_owner(
     )
 
 
+async def _notify_fix_watch_officer(
+    db: AsyncSession, row: Outbox, *, sender: NotificationSender
+) -> int:
+    complaint = await _complaint(db, row.payload)
+    recipients: list[str] = []
+    if complaint.assigned_staff_id:
+        staff = await db.get(StaffUser, complaint.assigned_staff_id)
+        if staff is not None and staff.active == 1 and staff.role == "officer":
+            recipients.append(staff.staff_id)
+    if not recipients and complaint.department_id:
+        recipients = list(
+            await db.scalars(
+                select(StaffUser.staff_id)
+                .join(StaffDepartment, StaffDepartment.staff_id == StaffUser.staff_id)
+                .where(
+                    StaffDepartment.department_id == complaint.department_id,
+                    StaffUser.role == "officer",
+                    StaffUser.active == 1,
+                )
+                .order_by(StaffUser.staff_id)
+            )
+        )
+    body = render_staff(
+        TOPIC_FIX_WATCH_RECURRENCE,
+        reference=complaint.public_id,
+        outbox_id=row.id,
+        topic=row.topic,
+    )
+    planned = [
+        PlannedNotification(recipient_id=officer, language="en", discreet=0, body=body)
+        for officer in recipients
+    ]
+    return await _deliver(
+        db,
+        outbox_id=row.id,
+        recipient_type="staff",
+        channel="email",
+        template_key=TOPIC_FIX_WATCH_RECURRENCE,
+        complaint_id=complaint.complaint_id,
+        planned=planned,
+        sender=sender,
+    )
+
+
 async def _notify_task_loop_owner(
     db: AsyncSession, row: Outbox, *, sender: NotificationSender
 ) -> int:
@@ -372,6 +491,35 @@ async def _notify_task_loop_owner(
         channel="email",
         template_key=TOPIC_TASK_LOOP_OWNER,
         complaint_id=complaint_id if isinstance(complaint_id, str) else None,
+        planned=planned,
+        sender=sender,
+    )
+
+
+async def _notify_admins_staff_change(
+    db: AsyncSession, row: Outbox, *, sender: NotificationSender
+) -> int:
+    staff_id = row.payload.get("staff_id")
+    reference = staff_id if isinstance(staff_id, str) else "-"
+    admins = list(
+        await db.scalars(
+            select(StaffUser.staff_id)
+            .where(StaffUser.role == "admin", StaffUser.active == 1)
+            .order_by(StaffUser.staff_id)
+        )
+    )
+    body = render_staff(row.topic, reference=reference, outbox_id=row.id, topic=row.topic)
+    planned = [
+        PlannedNotification(recipient_id=admin, language="en", discreet=0, body=body)
+        for admin in admins
+    ]
+    return await _deliver(
+        db,
+        outbox_id=row.id,
+        recipient_type="staff",
+        channel="email",
+        template_key=row.topic,
+        complaint_id=None,
         planned=planned,
         sender=sender,
     )
@@ -475,10 +623,20 @@ async def handle_outbox_topic(
         return await _notify_citizen(db, row, template_key="information_request", sender=adapter)
     if row.topic == TOPIC_ESCALATED_CITIZEN:
         return await _notify_citizen(db, row, template_key="complaint_escalated", sender=adapter)
+    if row.topic == TOPIC_CONFIRMATION_REMINDER:
+        return await _notify_citizen(db, row, template_key="confirmation_reminder", sender=adapter)
+    if row.topic == TOPIC_STAFF_REPLY:
+        return await _notify_citizen(db, row, template_key="staff_reply", sender=adapter)
+    if row.topic in (TOPIC_STAFF_ROLE_CHANGED, TOPIC_STAFF_ACTIVATION_CHANGED):
+        return await _notify_admins_staff_change(db, row, sender=adapter)
+    if row.topic == TOPIC_FIX_WATCH_RECURRENCE:
+        return await _notify_fix_watch_officer(db, row, sender=adapter)
     if row.topic == TOPIC_ESCALATION_OWNER:
         return await _notify_escalation_owner(db, row, sender=adapter)
     if row.topic == TOPIC_TASK_LOOP_OWNER:
         return await _notify_task_loop_owner(db, row, sender=adapter)
     if row.topic == TOPIC_DEPARTMENT_REASSIGNED:
         return await _notify_department(db, row, sender=adapter)
+    if row.topic == TOPIC_SLA_BREACH_RISK:
+        return await _notify_department_sla_risk(db, row, sender=adapter)
     raise UnhandledTopicError(row.topic)

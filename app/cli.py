@@ -154,6 +154,18 @@ async def _run(args: argparse.Namespace) -> str:
                 factory, cipher, settings, args.admin_email, args.officer_email
             )
             return f"Demo staff: admin {result['admin']}; officer {result['officer']}"
+        if args.command == "evaluate-autonomy":
+            from app.domain.autonomy import evaluate_autonomy_movements
+
+            async with factory.begin() as db:
+                autonomy_report = await evaluate_autonomy_movements(db)
+            return (
+                "Autonomy evaluated: "
+                f"evaluated {autonomy_report.evaluated}; "
+                f"promoted {autonomy_report.promoted}; "
+                f"demoted {autonomy_report.demoted}; "
+                f"unchanged {autonomy_report.unchanged}."
+            )
         if args.command in ("seed", "reset"):
             cipher = FieldCipher.from_settings(settings)
             datasets = Path(args.datasets) if args.datasets else DEFAULT_DATASETS
@@ -195,6 +207,7 @@ def main() -> None:
     seed.add_argument("--datasets", default=str(DEFAULT_DATASETS))
     reset = commands.add_parser("reset")
     reset.add_argument("--datasets", default=str(DEFAULT_DATASETS))
+    commands.add_parser("evaluate-autonomy")
     check = commands.add_parser("policy-check")
     check.add_argument("--version-dir", required=True)
     check.add_argument("--cases", required=True)

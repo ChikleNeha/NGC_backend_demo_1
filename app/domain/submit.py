@@ -15,6 +15,7 @@ from app.db.models.complaint import Complaint, Promise
 from app.db.models.identity import Citizen
 from app.db.models.outbox import Outbox
 from app.db.models.reference import Category
+from app.domain.fix_watcher import link_fix_watch
 from app.domain.guard import guard_text
 from app.domain.intake import build_draft_view, open_session, resolve_active_policy
 from app.domain.masking import mask_text
@@ -165,6 +166,9 @@ async def submit_complaint(
         )
     await change_status(db, complaint, Status.SUBMITTED, Actor.CITIZEN, actor_id=citizen_id)
     await route(db, complaint, screening, seen, policy=policy)
+    # Fix Watcher links a repeat complaint to an earlier closed case without
+    # changing this complaint's own ID, status, timeline events or promises.
+    await link_fix_watch(db, complaint, settings=settings, now=now)
 
     session.status = "submitted"
     db.add(

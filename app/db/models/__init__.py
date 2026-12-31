@@ -5,6 +5,12 @@ from app.db.models.assistant import (
     PendingConfirmation,
     ToolCall,
 )
+from app.db.models.closure import (
+    ClosureVerification,
+    ConfirmationReminder,
+    FixWatchLink,
+)
+from app.db.models.cluster import ClusterMember, ComplaintCluster
 from app.db.models.complaint import (
     Complaint,
     ComplaintEvent,
@@ -17,6 +23,7 @@ from app.db.models.complaint import (
     WorkOrder,
 )
 from app.db.models.escalation import EscalationAssignment, EscalationEvent
+from app.db.models.eval import EvalCase, EvalResult, EvalRun
 from app.db.models.evidence import EvidenceItem
 from app.db.models.identity import (
     AuthSession,
@@ -24,6 +31,7 @@ from app.db.models.identity import (
     OtpChallenge,
     StaffDepartment,
     StaffInvitation,
+    StaffRoleRequest,
     StaffUser,
 )
 from app.db.models.llm import LLMUsage
@@ -31,6 +39,7 @@ from app.db.models.outbox import IdempotencyKey, IngestJob, Notification, Outbox
 from app.db.models.policy import (
     FieldAnswer,
     InformationRequest,
+    PolicyAutonomy,
     PolicyCategory,
     PolicyDepartment,
     PolicyField,
@@ -38,6 +47,8 @@ from app.db.models.policy import (
     PolicyVersion,
 )
 from app.db.models.reference import Category, Department
+from app.db.models.risk import RiskScore
+from app.db.models.sealed import SealedAccess
 from app.db.models.search import (
     CategoryAlias,
     EmbeddingCache,
@@ -59,8 +70,12 @@ __all__ = [
     "Category",
     "CategoryAlias",
     "Citizen",
+    "ClosureVerification",
+    "ClusterMember",
     "Complaint",
+    "ComplaintCluster",
     "ComplaintEvent",
+    "ConfirmationReminder",
     "Conversation",
     "ConversationTurn",
     "DemoClock",
@@ -68,9 +83,13 @@ __all__ = [
     "EmbeddingCache",
     "EscalationAssignment",
     "EscalationEvent",
+    "EvalCase",
+    "EvalResult",
+    "EvalRun",
     "EvidenceItem",
     "Feedback",
     "FieldAnswer",
+    "FixWatchLink",
     "HistoricalDetail",
     "IdempotencyKey",
     "IndexJob",
@@ -85,6 +104,7 @@ __all__ = [
     "OtpChallenge",
     "Outbox",
     "PendingConfirmation",
+    "PolicyAutonomy",
     "PolicyCategory",
     "PolicyDepartment",
     "PolicyField",
@@ -92,9 +112,12 @@ __all__ = [
     "PolicyVersion",
     "Promise",
     "ReviewItem",
+    "RiskScore",
+    "SealedAccess",
     "SecurityFlag",
     "StaffDepartment",
     "StaffInvitation",
+    "StaffRoleRequest",
     "StaffUser",
     "StatusTransition",
     "TaskDependency",

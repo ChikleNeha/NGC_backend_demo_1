@@ -1626,6 +1626,21 @@ async def apply_snapshot(
             for record in snapshot.fields
         ]
     )
+    from app.domain.autonomy import seed_autonomy_row
+
+    db.add_all(
+        [
+            seed_autonomy_row(
+                policy_version_id=version_id,
+                department_id=record.responsible_department_id,
+                category_id=record.category_id,
+                sensitive=record.sensitive,
+                identity_hiding=record.identity_hiding,
+                auto_resolution_allowed=record.auto_resolution_allowed,
+            )
+            for record in snapshot.categories
+        ]
+    )
     await db.flush()
     await _sync_reference_rows(db, snapshot)
     re_evaluated = await _re_evaluate_open_cases(

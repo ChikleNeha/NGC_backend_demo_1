@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import structlog
 
 from app.config import Settings
@@ -12,12 +14,13 @@ logger = structlog.get_logger(__name__)
 PATTERNS = ("cc:retrieval:*", "cc:semantic:*")
 
 
-async def purge_search_caches(settings: Settings) -> int:
+async def purge_search_caches(settings: Settings, *, patterns: Sequence[str] | None = None) -> int:
     """Delete retrieval and semantic cache entries. Never raises to the caller."""
+    selected = tuple(patterns) if patterns is not None else PATTERNS
     client = create_redis_client(settings.redis_cache_url)
     deleted = 0
     try:
-        for pattern in PATTERNS:
+        for pattern in selected:
             keys = [key async for key in client.scan_iter(match=pattern, count=200)]
             if keys:
                 deleted += int(await client.delete(*keys))

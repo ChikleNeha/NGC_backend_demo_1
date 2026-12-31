@@ -51,6 +51,12 @@ WRITTEN_TOPICS = {
     "admin_alert.no_triage_officer",
     "admin_alert.no_triage_reveal",
     "admin_alert.promise_broken",
+    "notification.sla_breach_risk",
+    "notification.confirmation_reminder",
+    "notification.fix_watch_recurrence",
+    "notification.staff_reply",
+    "notification.staff_role_changed",
+    "notification.staff_activation_changed",
 }
 
 
@@ -214,12 +220,20 @@ def test_every_written_topic_has_an_explicit_classification() -> None:
         "admin_alert.no_triage_reveal",
         "admin_alert.promise_broken",
         "admin_alert.outbox_dead",
+        "notification.sla_breach_risk",
+        "notification.confirmation_reminder",
+        "notification.fix_watch_recurrence",
+        "notification.staff_reply",
+        "notification.staff_role_changed",
+        "notification.staff_activation_changed",
     }
     assert WRITTEN_TOPICS - handled == {"webhook.department"}
     assert handled <= set(STAFF_TEMPLATES) | set(CITIZEN_TEMPLATES) | {
         "notification.complaint_submitted",
         "notification.promise_broken",
         "notification.information_request",
+        "notification.confirmation_reminder",
+        "notification.staff_reply",
     }
 
 
@@ -285,6 +299,11 @@ def test_beat_schedule_matches_spec() -> None:
         "promise-watchtower",
         "escalation-checker",
         "retention-purge",
+        "risk-sla-hourly",
+        "risk-recurrence-nightly",
+        "autonomy-dial-nightly",
+        "promise-ledger-export-daily",
+        "confirmation-reminders-hourly",
     }
     assert schedule["outbox-sweeper"]["task"] == "workers.sweep_outbox"
     assert schedule["outbox-sweeper"]["schedule"] == 10.0
@@ -305,6 +324,12 @@ def test_worker_tasks_are_registered_with_retries() -> None:
         "workers.deliver_outbox",
         "workers.check_promises",
         "workers.purge_retention",
+        "workers.compute_sla_risk",
+        "workers.compute_recurrence_risk",
+        "workers.evaluate_autonomy",
+        "workers.export_promise_ledger",
+        "workers.send_confirmation_reminders",
+        "workers.run_eval",
     }
     assert registered <= set(celery_app.tasks)
     for name in registered:

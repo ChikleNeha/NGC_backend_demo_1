@@ -71,6 +71,11 @@ SUMMARY_TEMPLATES: dict[str, dict[str, str]] = {
         "mr": "तुम्हाला तक्रार दाखल करायची आहे का?",
         "hi": "क्या आप शिकायत दर्ज करना चाहते हैं?",
     },
+    "apply_cluster_action": {
+        "en": "Apply {action} to duplicate cluster {cluster_id}.",
+        "mr": "डुप्लिकेट क्लस्टर {cluster_id} वर {action} लागू करा.",
+        "hi": "डुप्लिकेट क्लस्टर {cluster_id} पर {action} लागू करें।",
+    },
 }
 
 
@@ -95,6 +100,8 @@ def render_summary(
     """Deterministic localized summary shown before a write is confirmed."""
     resolved = resolve_language(language)
     public_id = str(args.get("public_id", "")).strip()
+    cluster_id = str(args.get("cluster_id", "")).strip()
+    action = str(args.get("action", "")).strip()
     key = tool_name
     if tool_name == "submit_complaint" and args.get("filed_for_other"):
         key = "submit_complaint_other"
@@ -103,7 +110,9 @@ def render_summary(
     templates = SUMMARY_TEMPLATES.get(key)
     if templates is None:
         return "Confirm this action."
-    text = templates.get(resolved, templates["en"]).format(public_id=public_id)
+    text = templates.get(resolved, templates["en"]).format(
+        public_id=public_id, cluster_id=cluster_id, action=action
+    )
     return mask_text(text)
 
 

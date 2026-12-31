@@ -26,6 +26,13 @@ from app.domain.assistant.tools.registry import (
     ToolSpec,
     register,
 )
+from app.domain.clusters import (
+    ClusterDetail,
+    ClusterNotFound,
+    UnknownClusterAction,
+    get_cluster_detail,
+)
+from app.domain.clusters import apply_cluster_action as apply_cluster_action_domain
 from app.domain.complaint_views import complaint_detail_for_actor, is_sealed
 from app.domain.guard import prepare_untrusted_for_model
 from app.domain.masking import mask_text
@@ -391,11 +398,246 @@ GET_DECISION_TRACE = ToolSpec(
 )
 
 
+# --------------------------------------------------------------------------- cluster tools
+
+
+def _cluster_scope(ctx: ToolContext) -> tuple[str, ...] | None:
+    if ctx.principal.role == "admin":
+        return None
+    return tuple(ctx.principal.department_ids)
+
+
+async def _load_cluster_for_ctx(
+    session: AsyncSession, ctx: ToolContext, cluster_id: str
+) -> ClusterDetail:
+    if ctx.principal.role not in STAFF_ROLES:
+        raise ToolError(ToolErrorCode.FORBIDDEN, retryable=False)
+    try:
+        return await get_cluster_detail(
+            session, cluster_id=cluster_id, department_scope=_cluster_scope(ctx)
+        )
+    except ClusterNotFound:
+        raise ToolError(ToolErrorCode.NOT_FOUND, retryable=False) from None
+
+
+def _cluster_id_from_raw(raw: Any) -> str:
+    if isinstance(raw, dict):
+        return str(raw.get("cluster_id") or "")
+    return ""
+
+
+async def _authorize_cluster_summary(session: AsyncSession, ctx: ToolContext, raw: Any) -> None:
+    cluster_id = _cluster_id_from_raw(raw)
+    if not cluster_id:
+        raise ToolError(ToolErrorCode.FORBIDDEN, retryable=False)
+    await _load_cluster_for_ctx(session, ctx, cluster_id)
+
+
+async def _authorize_cluster_action(session: AsyncSession, ctx: ToolContext, raw: Any) -> None:
+    cluster_id = _cluster_id_from_raw(raw)
+    if not cluster_id:
+        raise ToolError(ToolErrorCode.FORBIDDEN, retryable=False)
+    detail = await _load_cluster_for_ctx(session, ctx, cluster_id)
+    if detail.cluster.sealed or any(
+        member.sensitive or member.identity_hidden for member in detail.members
+    ):
+        raise ToolError(ToolErrorCode.POLICY_BLOCKED, retryable=False)
+
+
+class ClusterSummaryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cluster_id: str = Field(min_length=1, max_length=64)
+
+
+class ClusterSummaryMember(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    public_id: str
+    status: str
+    filed_at: datetime
+    masked_snippet: str | None = None
+
+
+class ClusterSummaryOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cluster_id: str
+    category_id: str | None
+    category_label: str | None
+    department_id: str | None
+    status: str
+    size: int
+    sealed: bool
+    sealed_member_count: int
+    shared_summary: str | None
+    risk_level: str | None = None
+    risk_score: float | None = None
+    root_cause_review_flagged: bool = False
+    masked_members: list[ClusterSummaryMember]
+    source_ids: list[str]
+
+
+async def _get_cluster_summary(
+    session: AsyncSession, ctx: ToolContext, args: BaseModel
+) -> ClusterSummaryOutput:
+    if not isinstance(args, ClusterSummaryInput):
+        raise ToolError(ToolErrorCode.INTERNAL, retryable=False)
+    detail = await _load_cluster_for_ctx(session, ctx, args.cluster_id)
+    info = detail.cluster
+    sealed_member_count = 0
+    masked_members: list[ClusterSummaryMember] = []
+    for member in detail.members:
+        if member.sensitive or member.identity_hidden:
+            sealed_member_count += 1
+            continue
+        masked_members.append(
+            ClusterSummaryMember(
+                public_id=member.public_id,
+                status=member.status,
+                filed_at=member.filed_at,
+                masked_snippet=mask_text(member.masked_snippet) if member.masked_snippet else None,
+            )
+        )
+    source_ids = [f"cluster:{info.cluster_id}"]
+    source_ids.extend(f"complaint:{member.public_id}" for member in masked_members)
+    return ClusterSummaryOutput(
+        cluster_id=info.cluster_id,
+        category_id=info.category_id,
+        category_label=info.category_label,
+        department_id=info.department_id,
+        status=info.status,
+        size=info.size,
+        sealed=info.sealed,
+        sealed_member_count=sealed_member_count,
+        shared_summary=info.shared_summary,
+        risk_level=info.risk_level,
+        risk_score=info.risk_score,
+        root_cause_review_flagged=info.root_cause_review_flagged,
+        masked_members=masked_members,
+        source_ids=source_ids,
+    )
+
+
+GET_CLUSTER_SUMMARY = ToolSpec(
+    name="get_cluster_summary",
+    version="v1",
+    description=(
+        "Read a duplicate cluster summary and masked member snippets for a staff member "
+        "inside their department. Sealed and sensitive members are omitted."
+    ),
+    input_model=ClusterSummaryInput,
+    output_model=ClusterSummaryOutput,
+    permissions=STAFF_ROLES,
+    side_effects=False,
+    confirmation_mode="none",
+    timeout_ms=3000,
+    retry=RetryPolicy(max_retries=1, base_delay_ms=200),
+    rate_limit=RateLimitPolicy(max_calls=30, window_seconds=60),
+    cache="none",
+    handler=_get_cluster_summary,
+    authorize=_authorize_cluster_summary,
+    source_ids=lambda payload: list(payload.get("source_ids") or []),
+)
+
+
+class ClusterActionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cluster_id: str = Field(min_length=1, max_length=64)
+    action: Literal[
+        "merge_members",
+        "mark_duplicate",
+        "assign_officer",
+        "escalate",
+        "confirm",
+        "reject",
+        "split",
+    ]
+    complaint_ids: list[str] = Field(default_factory=list, max_length=200)
+    staff_id: str | None = Field(default=None, max_length=64)
+
+
+class ClusterActionOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cluster_id: str
+    action: str
+    status: str
+    member_count: int
+    outcome: str
+    rule_id: str
+    applied: bool
+    review_id: str | None = None
+
+
+async def _apply_cluster_action(
+    session: AsyncSession, ctx: ToolContext, args: BaseModel
+) -> ClusterActionOutput:
+    if not isinstance(args, ClusterActionInput):
+        raise ToolError(ToolErrorCode.INTERNAL, retryable=False)
+    detail = await _load_cluster_for_ctx(session, ctx, args.cluster_id)
+    if detail.cluster.sealed or any(
+        member.sensitive or member.identity_hidden for member in detail.members
+    ):
+        raise ToolError(ToolErrorCode.POLICY_BLOCKED, retryable=False)
+    try:
+        result = await apply_cluster_action_domain(
+            session,
+            cluster_id=args.cluster_id,
+            action=args.action,
+            actor_type=ctx.principal.role,
+            actor_id=ctx.principal.subject_id,
+            department_scope=_cluster_scope(ctx),
+            complaint_ids=args.complaint_ids,
+            staff_id=args.staff_id,
+            trace_id=ctx.trace_id,
+        )
+    except UnknownClusterAction:
+        raise ToolError(ToolErrorCode.VALIDATION_ERROR, retryable=False) from None
+    except ClusterNotFound:
+        raise ToolError(ToolErrorCode.NOT_FOUND, retryable=False) from None
+    except ValueError:
+        raise ToolError(ToolErrorCode.VALIDATION_ERROR, retryable=False) from None
+    return ClusterActionOutput(
+        cluster_id=result.cluster_id,
+        action=result.action,
+        status=result.status,
+        member_count=result.member_count,
+        outcome=result.outcome,
+        rule_id=result.rule_id,
+        applied=result.applied,
+        review_id=result.review_id,
+    )
+
+
+APPLY_CLUSTER_ACTION = ToolSpec(
+    name="apply_cluster_action",
+    version="v1",
+    description=(
+        "Apply a whitelisted reversible action to a duplicate cluster. Always requires "
+        "confirmation. Refused for sealed or sensitive members."
+    ),
+    input_model=ClusterActionInput,
+    output_model=ClusterActionOutput,
+    permissions=STAFF_ROLES,
+    side_effects=True,
+    confirmation_mode="required",
+    timeout_ms=5000,
+    retry=RetryPolicy(max_retries=1, base_delay_ms=200),
+    rate_limit=RateLimitPolicy(max_calls=20, window_seconds=60),
+    cache="none",
+    handler=_apply_cluster_action,
+    authorize=_authorize_cluster_action,
+)
+
+
 def register_staff_tools() -> None:
     from app.domain.assistant.tools.registry import registry
 
     existing = registry()
-    for spec in (SUMMARIZE_CASE, DRAFT_REPLY, GET_DECISION_TRACE):
+    for spec in (
+        SUMMARIZE_CASE,
+        DRAFT_REPLY,
+        GET_DECISION_TRACE,
+        GET_CLUSTER_SUMMARY,
+        APPLY_CLUSTER_ACTION,
+    ):
         if not existing.has(spec.name):
             register(spec)
 

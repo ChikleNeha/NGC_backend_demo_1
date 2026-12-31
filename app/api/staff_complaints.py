@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,12 +14,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import Auth, require
 from app.api.errors import AppError, ErrorCode
 from app.api.idempotency import claim
-from app.auth.crypto import keyed_hash
+from app.auth.crypto import DecryptionError, FieldCipher, keyed_hash, new_ulid
 from app.auth.permissions import STEP_UP_WINDOW, Permission, department_scope
 from app.auth.sessions import Principal
-from app.db.models import Category, Complaint, EvidenceItem, Promise, ReviewItem, StaffUser
+from app.db.models import (
+    Category,
+    Complaint,
+    EvidenceItem,
+    Outbox,
+    Promise,
+    ReviewItem,
+    SealedAccess,
+    StaffUser,
+)
 from app.db.session import create_session_factory
 from app.domain.audit import append_event
+from app.domain.closure import linked_earlier_cases, store_resolution_note, verify_closure
+from app.domain.complaint_views import CLOSED_STATUSES
 from app.domain.evidence import EvidenceError, Verdict, summary_for
 from app.domain.evidence_service import (
     decide_evidence,
@@ -28,7 +39,9 @@ from app.domain.evidence_service import (
     record_comparison,
 )
 from app.domain.masking import mask_text
+from app.domain.notifications import TOPIC_STAFF_REPLY
 from app.domain.promises import settle_promise
+from app.domain.risk import current_risk, risk_for_complaints
 from app.domain.routing import assign, change_status
 from app.domain.sensitivity import CARRIED_KEY, Flags, clear_earlier_flags
 from app.domain.state_machine import (
@@ -50,6 +63,10 @@ Reason = Annotated[
 ]
 Reviewer = Annotated[Principal, Depends(require(Permission.REVIEW_DECISIONS))]
 Transitioner = Annotated[Principal, Depends(require(Permission.TRANSITION_STATUS))]
+Revealer = Annotated[Principal, Depends(require(Permission.REQUEST_REVEAL))]
+Replier = Annotated[Principal, Depends(require(Permission.REPLY_TO_CITIZEN))]
+
+REVEAL_TTL = timedelta(minutes=15)
 
 
 class Changes(BaseModel):
@@ -100,10 +117,65 @@ class QueueOut(BaseModel):
     next_cursor: str | None
 
 
+class StaffComplaintItem(BaseModel):
+    complaint_id: str
+    public_id: str
+    status: str
+    category_id: str | None
+    department_id: str | None
+    filed_at: datetime
+    sla_due_at: datetime | None
+    sensitive: bool
+    identity_hidden: bool
+    sealed: bool
+    masked_snippet: str | None
+    risk_level: str | None = None
+    risk_score: float | None = None
+
+
+class StaffComplaintListOut(BaseModel):
+    items: list[StaffComplaintItem]
+    limit: int
+    offset: int
+
+
+class LinkedEarlierCaseOut(BaseModel):
+    link_id: str
+    complaint_id: str
+    public_id: str
+    status: str
+    closed_at: datetime | None
+
+
+class StaffComplaintDetailOut(BaseModel):
+    complaint_id: str
+    public_id: str
+    status: str
+    category_id: str | None
+    department_id: str | None
+    filed_at: datetime
+    sla_due_at: datetime | None
+    sensitive: bool
+    identity_hidden: bool
+    sealed: bool
+    text_masked: str | None
+    risk_level: str | None = None
+    risk_score: float | None = None
+    linked_earlier_cases: list[LinkedEarlierCaseOut] = Field(default_factory=list)
+
+
+ResolutionNote = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, max_length=2000),
+    Field(description="What was fixed, in masked form. Stored encrypted, never in logs."),
+]
+
+
 class TransitionIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     to_status: Status
     reason: Reason | None = None
+    resolution_note: ResolutionNote | None = None
 
 
 class TransitionOut(BaseModel):
@@ -205,6 +277,380 @@ async def list_reviews(
         )
     next_cursor = items[-1].review_id if len(rows) > limit else None
     return QueueOut(items=items, next_cursor=next_cursor)
+
+
+def _staff_scope_filter(principal: Principal) -> ColumnElement[bool] | None:
+    scope = department_scope(principal)
+    if scope is None:
+        return None
+    return Complaint.department_id.in_(scope)
+
+
+@router.get("/complaints", response_model=StaffComplaintListOut)
+async def list_staff_complaints(
+    principal: Reviewer,
+    db: Db,
+    status: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> StaffComplaintListOut:
+    """Department-scoped staff complaint list with masked text and current risk only."""
+    query = select(Complaint).order_by(Complaint.filed_at.desc(), Complaint.complaint_id.desc())
+    scope_filter = _staff_scope_filter(principal)
+    if scope_filter is not None:
+        query = query.where(scope_filter)
+    if status:
+        query = query.where(Complaint.status == status)
+    rows = list(await db.scalars(query.offset(offset).limit(limit)))
+    risks = await risk_for_complaints(db, [row.complaint_id for row in rows])
+    items: list[StaffComplaintItem] = []
+    for row in rows:
+        sealed = bool(row.sensitive or row.identity_hidden)
+        risk = risks.get(row.complaint_id)
+        items.append(
+            StaffComplaintItem(
+                complaint_id=row.complaint_id,
+                public_id=row.public_id,
+                status=row.status,
+                category_id=row.category_id,
+                department_id=row.department_id,
+                filed_at=row.filed_at,
+                sla_due_at=row.sla_due_at,
+                sensitive=bool(row.sensitive),
+                identity_hidden=bool(row.identity_hidden),
+                sealed=sealed,
+                masked_snippet=None if sealed else mask_text(row.text_masked or "")[:200],
+                risk_level=risk.level if risk is not None else None,
+                risk_score=risk.score if risk is not None else None,
+            )
+        )
+    return StaffComplaintListOut(items=items, limit=limit, offset=offset)
+
+
+@router.get("/complaints/{complaint_id}", response_model=StaffComplaintDetailOut)
+async def get_staff_complaint(
+    complaint_id: str,
+    principal: Reviewer,
+    db: Db,
+) -> StaffComplaintDetailOut:
+    """Department-scoped staff detail. Sealed text is never returned."""
+    query = select(Complaint).where(
+        or_(Complaint.complaint_id == complaint_id, Complaint.public_id == complaint_id)
+    )
+    scope_filter = _staff_scope_filter(principal)
+    if scope_filter is not None:
+        query = query.where(scope_filter)
+    row = await db.scalar(query)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    sealed = bool(row.sensitive or row.identity_hidden)
+    risk = await current_risk(db, row.complaint_id)
+    earlier = await linked_earlier_cases(db, row.complaint_id, department_id=row.department_id)
+    return StaffComplaintDetailOut(
+        complaint_id=row.complaint_id,
+        public_id=row.public_id,
+        status=row.status,
+        category_id=row.category_id,
+        department_id=row.department_id,
+        filed_at=row.filed_at,
+        sla_due_at=row.sla_due_at,
+        sensitive=bool(row.sensitive),
+        identity_hidden=bool(row.identity_hidden),
+        sealed=sealed,
+        text_masked=None if sealed else mask_text(row.text_masked or ""),
+        risk_level=risk.level if risk is not None else None,
+        risk_score=risk.score if risk is not None else None,
+        linked_earlier_cases=[
+            LinkedEarlierCaseOut(
+                link_id=link.link_id,
+                complaint_id=link.complaint_id,
+                public_id=link.public_id,
+                status=link.status,
+                closed_at=link.closed_at,
+            )
+            for link in earlier
+        ],
+    )
+
+
+class RevealIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Reason
+    identity: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("identity", "reveal_identity"),
+        description="Ask to reveal the private handle. Needs a second admin approval.",
+    )
+
+
+class RevealOut(BaseModel):
+    access_id: str
+    text: str | None = None
+    handle: str | None = None
+    identity: str | None = None
+    status: str | None = None
+    expires_at: datetime
+
+
+class ApproveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Reason | None = None
+
+
+class ReplyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class ReplyOut(BaseModel):
+    public_id: str
+    status: str
+    event_id: int
+    notification_queued: bool
+
+
+async def _has_reveal_flag(db: AsyncSession, principal: Principal) -> bool:
+    flag = await db.scalar(
+        select(StaffUser.can_reveal_sealed).where(
+            StaffUser.staff_id == principal.subject_id,
+            StaffUser.active == 1,
+        )
+    )
+    return bool(flag)
+
+
+@router.post(
+    "/complaints/{complaint_id}/reveal",
+    response_model=RevealOut,
+    response_model_exclude_none=True,
+)
+async def reveal_complaint(
+    complaint_id: str,
+    body: RevealIn,
+    auth: Auth,
+    principal: Revealer,
+    db: Db,
+) -> RevealOut:
+    """Open sealed text for 15 minutes after a written reason. Identity needs approval."""
+    query = select(Complaint).where(
+        or_(Complaint.complaint_id == complaint_id, Complaint.public_id == complaint_id)
+    )
+    scope_filter = _staff_scope_filter(principal)
+    if scope_filter is not None:
+        query = query.where(scope_filter)
+    complaint = await db.scalar(query)
+    if complaint is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    if not await _has_reveal_flag(db, principal):
+        raise AppError(ErrorCode.FORBIDDEN, "Sealed reveal is not enabled for this account.")
+    require_step_up(principal)
+    if not (complaint.sensitive or complaint.identity_hidden):
+        raise AppError(ErrorCode.CONFLICT, "This complaint is not sealed.")
+
+    now = datetime.now(UTC)
+    expires_at = now + REVEAL_TTL
+    masked_reason = mask_text(body.reason)
+    access_id = new_ulid()
+    reason_hmac = keyed_hash(auth.settings.phone_pepper, "reveal_reason", masked_reason)
+
+    if body.identity:
+        db.add(
+            SealedAccess(
+                access_id=access_id,
+                complaint_id=complaint.complaint_id,
+                staff_id=principal.subject_id,
+                reason=masked_reason,
+                scope="identity",
+                status="pending_approval",
+                expires_at=expires_at,
+                created_at=now,
+            )
+        )
+        await db.flush()
+        await append_event(
+            db,
+            complaint_id=complaint.complaint_id,
+            actor_type=principal.role,
+            actor_id=principal.subject_id,
+            action="sealed_reveal",
+            detail={
+                "access_id": access_id,
+                "complaint_id": complaint.complaint_id,
+                "staff_id": principal.subject_id,
+                "scope": "identity",
+                "status": "pending_approval",
+                "reason_hmac": reason_hmac,
+            },
+        )
+        await db.commit()
+        return RevealOut(access_id=access_id, status="pending_approval", expires_at=expires_at)
+
+    try:
+        plaintext = FieldCipher.from_settings(auth.settings).decrypt(
+            complaint.text_key_id,
+            complaint.text_original_enc,
+            f"complaints.text_original:{complaint.complaint_id}",
+        )
+    except DecryptionError:
+        raise AppError(ErrorCode.INTERNAL_ERROR, "Sealed text could not be opened.") from None
+
+    db.add(
+        SealedAccess(
+            access_id=access_id,
+            complaint_id=complaint.complaint_id,
+            staff_id=principal.subject_id,
+            reason=masked_reason,
+            scope="text",
+            status="active",
+            expires_at=expires_at,
+            created_at=now,
+        )
+    )
+    await db.flush()
+    await append_event(
+        db,
+        complaint_id=complaint.complaint_id,
+        actor_type=principal.role,
+        actor_id=principal.subject_id,
+        action="sealed_reveal",
+        detail={
+            "access_id": access_id,
+            "complaint_id": complaint.complaint_id,
+            "staff_id": principal.subject_id,
+            "scope": "text",
+            "status": "active",
+            "reason_hmac": reason_hmac,
+        },
+    )
+    await db.commit()
+    return RevealOut(access_id=access_id, text=plaintext, expires_at=expires_at)
+
+
+@router.post(
+    "/sealed-access/{access_id}/approve",
+    response_model=RevealOut,
+    response_model_exclude_none=True,
+)
+async def approve_identity_reveal(
+    access_id: str,
+    auth: Auth,
+    principal: Revealer,
+    db: Db,
+    body: ApproveIn | None = None,
+) -> RevealOut:
+    """Second-admin approval for an identity reveal request (step up required)."""
+    if principal.role != "admin":
+        raise AppError(ErrorCode.FORBIDDEN, "A second admin must approve identity reveal.")
+    if not await _has_reveal_flag(db, principal):
+        raise AppError(ErrorCode.FORBIDDEN, "Sealed reveal is not enabled for this account.")
+    require_step_up(principal)
+    access = await db.scalar(
+        select(SealedAccess).where(SealedAccess.access_id == access_id).with_for_update()
+    )
+    if access is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    if access.staff_id == principal.subject_id:
+        raise AppError(ErrorCode.FORBIDDEN, "A different admin must approve identity reveal.")
+    if access.scope != "identity":
+        raise AppError(ErrorCode.CONFLICT, "This request is not an identity reveal.")
+    now = datetime.now(UTC)
+    if access.status != "pending_approval":
+        raise AppError(ErrorCode.CONFLICT, "This reveal request is no longer pending.")
+    if access.expires_at <= now:
+        access.status = "expired"
+        await db.commit()
+        raise AppError(ErrorCode.CONFLICT, "This reveal request has expired.")
+
+    complaint = await db.get(Complaint, access.complaint_id)
+    if complaint is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    access.status = "active"
+    access.second_approver_id = principal.subject_id
+    access.approved_at = now
+    access.expires_at = now + REVEAL_TTL
+    detail: dict[str, str | int | bool | None] = {
+        "access_id": access.access_id,
+        "complaint_id": access.complaint_id,
+        "staff_id": access.staff_id,
+        "second_approver_id": principal.subject_id,
+        "reason_hmac": keyed_hash(auth.settings.phone_pepper, "reveal_reason", access.reason),
+    }
+    if body is not None and body.reason is not None:
+        detail["approval_reason_hmac"] = keyed_hash(
+            auth.settings.phone_pepper, "reveal_approval_reason", mask_text(body.reason)
+        )
+    await append_event(
+        db,
+        complaint_id=complaint.complaint_id,
+        actor_type=principal.role,
+        actor_id=principal.subject_id,
+        action="sealed_identity_approved",
+        detail=detail,
+    )
+    await db.commit()
+    return RevealOut(
+        access_id=access.access_id,
+        handle=complaint.handle,
+        identity=complaint.handle,
+        status="active",
+        expires_at=access.expires_at,
+    )
+
+
+@router.post("/complaints/{complaint_id}/reply", response_model=ReplyOut)
+async def reply_to_citizen(
+    complaint_id: str,
+    body: ReplyIn,
+    request: Request,
+    auth: Auth,
+    principal: Replier,
+    db: Db,
+) -> Response:
+    """Send a masked reply to the citizen and queue one discreet/localized notice."""
+    entry = await claim(db, request, auth.settings, principal, "staff.reply", body)
+    if entry.replay is not None:
+        return entry.replay
+
+    query = select(Complaint).where(
+        or_(Complaint.complaint_id == complaint_id, Complaint.public_id == complaint_id)
+    )
+    scope_filter = _staff_scope_filter(principal)
+    if scope_filter is not None:
+        query = query.where(scope_filter)
+    complaint = await db.scalar(query.with_for_update().execution_options(populate_existing=True))
+    if complaint is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    if complaint.status in CLOSED_STATUSES:
+        raise AppError(ErrorCode.CONFLICT, "This complaint is closed.")
+
+    masked = mask_text(body.message)
+    event = await append_event(
+        db,
+        complaint_id=complaint.complaint_id,
+        actor_type=principal.role,
+        actor_id=principal.subject_id,
+        action="staff_reply",
+        reason=masked,
+        detail={
+            "message_hmac": keyed_hash(auth.settings.phone_pepper, "staff_reply", masked),
+        },
+        trace_id=getattr(request.state, "trace_id", None),
+    )
+    db.add(
+        Outbox(
+            id=new_ulid(),
+            topic=TOPIC_STAFF_REPLY,
+            payload={"complaint_id": complaint.complaint_id, "event_id": event.event_id},
+        )
+    )
+    await db.flush()
+    out = ReplyOut(
+        public_id=complaint.public_id,
+        status=complaint.status,
+        event_id=event.event_id,
+        notification_queued=True,
+    )
+    return await entry.finish(200, out)
 
 
 @router.post("/review_queue/{review_id}/decision", response_model=DecisionOut)
@@ -369,11 +815,18 @@ async def transition_complaint(
                     ],
                 },
             )
+    note = body.resolution_note or body.reason
     detail: dict[str, str | int | bool | None] | None = None
     if body.reason:
         detail = {
             "reason_hmac": keyed_hash(auth.settings.phone_pepper, "transition_reason", body.reason)
         }
+    if target is Status.RESOLVED_PENDING_CONFIRMATION and note:
+        detail = dict(detail or {})
+        detail["resolution_note_present"] = True
+        detail["resolution_note_hmac"] = keyed_hash(
+            auth.settings.phone_pepper, "resolution_note", note
+        )
 
     try:
         if target is Status.ASSIGNED:
@@ -425,6 +878,19 @@ async def transition_complaint(
     elif target is Status.RESOLVED_PENDING_CONFIRMATION:
         complaint.resolved_at = datetime.now(UTC)
         await _settle_pending(db, complaint.complaint_id, "resolution")
+        cipher = FieldCipher.from_settings(auth.settings)
+        masked_note = store_resolution_note(complaint, note, cipher)
+        await verify_closure(
+            db,
+            complaint,
+            resolution_note=masked_note,
+            cipher=cipher,
+            settings=auth.settings,
+            actor_id=principal.subject_id,
+            actor_role="staff",
+            trace_id=getattr(request.state, "trace_id", None),
+            now=complaint.resolved_at,
+        )
     elif target is Status.IN_PROGRESS and previous in (
         Status.ASSIGNED,
         Status.REOPENED,

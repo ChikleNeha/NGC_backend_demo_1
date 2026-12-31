@@ -2,15 +2,20 @@
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog import get_logger
 
 from app.auth.crypto import new_ulid
 from app.db.models import Complaint, Promise
 from app.domain.audit import GENESIS, append_event
+
+log = get_logger(__name__)
 
 ASSIGNMENT_WITHIN = timedelta(days=1)
 FIRST_UPDATE_WITHIN = timedelta(days=3)
@@ -216,6 +221,112 @@ async def append_resolution_promise(
     )
     await db.flush()
     return promise
+
+
+@dataclass(frozen=True)
+class PromiseExportReport:
+    exported: bool = False
+    skipped_existing: bool = False
+    path: str | None = None
+    chain_count: int = 0
+    head_hash: str | None = None
+
+
+def _export_target(path: str, day: str) -> Path:
+    target = Path(path)
+    if target.suffix.lower() in {".json", ".jsonl", ".txt"}:
+        return target.with_name(f"{target.stem}-{day}{target.suffix}")
+    return target / f"promise-ledger-{day}.json"
+
+
+async def export_promise_ledger(
+    db: AsyncSession,
+    *,
+    path: str | None,
+    now: datetime | None = None,
+) -> PromiseExportReport:
+    """Write each complaint's latest promise chain head hash for the day, once.
+
+    No complaint text or secret is written or logged. Unset path is a disabled no-op.
+    """
+    if not path:
+        log.info("promise_ledger_export_disabled")
+        return PromiseExportReport()
+    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    day = moment.date().isoformat()
+    target = _export_target(path, day)
+    if target.exists():
+        log.info("promise_ledger_export_skipped", date=day)
+        return PromiseExportReport(skipped_existing=True, path=str(target))
+    latest = select(
+        Promise.promise_id.label("promise_id"),
+        func.row_number()
+        .over(partition_by=Promise.complaint_id, order_by=Promise.seq.desc())
+        .label("rn"),
+    ).subquery()
+    chains = list(
+        await db.scalars(
+            select(Promise)
+            .join(latest, Promise.promise_id == latest.c.promise_id)
+            .where(latest.c.rn == 1)
+            .order_by(Promise.complaint_id)
+        )
+    )
+    payload_chains = [
+        {
+            "complaint_id": row.complaint_id,
+            "promise_id": row.promise_id,
+            "seq": row.seq,
+            "kind": row.kind,
+            "head_hash": row.hash,
+            "hash": row.hash,
+            "due_at": row.due_at.astimezone(UTC).isoformat(),
+        }
+        for row in chains
+    ]
+    digest = sha256(
+        "\n".join(f"{item['complaint_id']}:{item['head_hash']}" for item in payload_chains).encode()
+    ).hexdigest()
+    payload = {
+        "date": day,
+        "exported_at": moment.isoformat(),
+        "head_hash": digest,
+        "chain_count": len(payload_chains),
+        "chains": payload_chains,
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("x", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+    except FileExistsError:
+        log.info("promise_ledger_export_skipped", date=day)
+        return PromiseExportReport(skipped_existing=True, path=str(target))
+    await append_event(
+        db,
+        complaint_id=None,
+        actor_type="system",
+        action="promise_ledger_exported",
+        detail={
+            "date": day,
+            "chain_count": len(payload_chains),
+            "head_hash": digest,
+            "file": target.name,
+        },
+        policy_rule="promise_ledger_daily_export",
+    )
+    await db.flush()
+    log.info(
+        "promise_ledger_exported",
+        date=day,
+        chain_count=len(payload_chains),
+        head_hash=digest,
+    )
+    return PromiseExportReport(
+        exported=True,
+        path=str(target),
+        chain_count=len(payload_chains),
+        head_hash=digest,
+    )
 
 
 async def settle_promise(db: AsyncSession, promise_id: str, *, kept: bool) -> bool:

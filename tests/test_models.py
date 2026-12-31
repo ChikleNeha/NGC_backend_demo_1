@@ -33,6 +33,7 @@ def test_only_expected_tables_are_registered() -> None:
         "policy_departments",
         "policy_categories",
         "policy_local_rules",
+        "policy_autonomy",
         "policy_fields",
         "information_requests",
         "field_answers",
@@ -46,6 +47,24 @@ def test_only_expected_tables_are_registered() -> None:
         "tool_calls",
         "pending_confirmations",
         "ai_outputs",
+        "evidence_items",
+        "complaint_clusters",
+        "cluster_members",
+        "risk_scores",
+        "knowledge_documents",
+        "knowledge_chunks",
+        "index_state",
+        "index_jobs",
+        "embedding_cache",
+        "category_aliases",
+        "closure_verifications",
+        "confirmation_reminders",
+        "fix_watch_links",
+        "sealed_access",
+        "staff_role_requests",
+        "eval_cases",
+        "eval_runs",
+        "eval_results",
     }
 
 
@@ -53,6 +72,26 @@ def test_staff_email_is_not_stored_in_plain_text() -> None:
     columns = set(StaffUser.__table__.columns.keys())
     assert "email" not in columns
     assert {"email_hash", "email_enc", "email_key_id"} <= columns
+
+
+def test_staff_reveal_column_and_sealed_access_columns() -> None:
+    staff_columns = set(StaffUser.__table__.columns.keys())
+    assert "can_reveal_sealed" in staff_columns
+    from app.db.models import SealedAccess
+
+    columns = set(SealedAccess.__table__.columns.keys())
+    assert {
+        "access_id",
+        "complaint_id",
+        "staff_id",
+        "reason",
+        "scope",
+        "status",
+        "second_approver_id",
+        "approved_at",
+        "created_at",
+        "expires_at",
+    } <= columns
 
 
 def test_departments_has_dataset_guide_columns() -> None:

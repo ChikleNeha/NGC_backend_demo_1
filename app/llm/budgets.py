@@ -35,6 +35,17 @@ class BudgetDecision:
     global_token_cap: int
 
 
+@dataclass(frozen=True)
+class BudgetStatus:
+    mode: BudgetMode
+    global_tokens_used: int
+    global_token_cap: int
+    economy_percent: int
+    essential_percent: int
+    citizen_daily_limit: int
+    staff_daily_limit: int
+
+
 def _parse_int_list(raw: object) -> tuple[int, ...]:
     if not raw:
         return (50, 80, 100)
@@ -150,6 +161,30 @@ class BudgetManager:
             actor_tokens_limit=limit,
             global_tokens_used=global_used,
             global_token_cap=cap,
+        )
+
+    async def status(self) -> BudgetStatus:
+        """Current global budget mode and counters, without touching actor budgets."""
+        day = self._day()
+        global_used = await self._read(self._global_key(day))
+        cap = self.global_cap
+        economy_pct = int(getattr(self._settings, "llm_economy_percent", 80))
+        essential_pct = int(getattr(self._settings, "llm_essential_percent", 100))
+        mode: BudgetMode = "normal"
+        if cap > 0:
+            percent = global_used / cap * 100
+            if percent >= essential_pct or global_used >= cap:
+                mode = "essential"
+            elif percent >= economy_pct:
+                mode = "economy"
+        return BudgetStatus(
+            mode=mode,
+            global_tokens_used=global_used,
+            global_token_cap=cap,
+            economy_percent=economy_pct,
+            essential_percent=essential_pct,
+            citizen_daily_limit=int(getattr(self._settings, "llm_daily_tokens_citizen", 60_000)),
+            staff_daily_limit=int(getattr(self._settings, "llm_daily_tokens_staff", 400_000)),
         )
 
     def economy_max_output(self, requested: int | None) -> int | None:

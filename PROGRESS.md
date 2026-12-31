@@ -2,8 +2,8 @@
 
 
 
-Current phase: 5 (Assistant) - Slice 5C done
-Current module: Phase 5 Slice C (edge cases + staff tools) complete; next: Phase 5 Slice D (knowledge and similarity)
+Current phase: 7 (Staff + Admin) - Slice F done
+Current module: Phase 7 Slice F (admin reference/ops/eval/trace) complete; next: Phase 7 remaining slices per doc/phases/Phase7_StaffAdmin.md
 
 Rule: one module per chat. At its end, update this file for the next one.
 
@@ -1924,3 +1924,340 @@ always null. Added `summary_for(verdict, flags)` -> plain sentence used in the
 compare response and the officer lists ("This photo needs review: ...").
 Tests annotated for mypy (`tests/test_ext4_evidence.py`, 15 tests);
 ruff/mypy clean; config env-example test passes.
+
+## Phase 7 Slice A: clusters + Autonomy Dial (spec 14.3) (2026-12-31)
+
+- Migration `0023_clusters_autonomy.py` + ORM `complaint_clusters`, `cluster_members`,
+  `policy_autonomy` (levels 0-2, category ceiling, rule id), exported from
+  `app/db/models/__init__.py`.
+- `app/domain/clusters.py`: similarity grouping with sealed/sensitive redaction,
+  member merge/unmerge, shared summary counts only, cluster actions, department/admin
+  scope filtering and stats refresh.
+- `app/domain/autonomy.py`: active policy snapshot lookup, dial ceilings, rule ids,
+  seeding/reading rows and admin change rules.
+- APIs: `GET /v1/staff/clusters` and `GET /v1/staff/clusters/{id}` (department-scoped
+  masked summaries) and `GET/PATCH /v1/admin/autonomy` (`READ_AUDIT` read,
+  `CHANGE_AUTONOMY` with step-up and audit chain records).
+- Assistant staff tools (`get_cluster_summary`, `get_cluster_detail`) expose only
+  masked members and source ids; confirmation text added for autonomy changes.
+- Tests: `tests/test_clusters.py` covers grouping, scope isolation, sealed/sensitive
+  redaction, admin dial changes, audit rows and staff assistant summary.
+
+## Phase 7 Slice B: risk prediction, autonomy movement, Promise Ledger admin/export (spec 14.2-14.4) (2026-12-31)
+
+- Migration `0024_risk_scores_autonomy_movements.py` + ORM `risk_scores` (kind
+  `sla_breach|recurrence`, score 0..1, level low/medium/high, factors JSON, unique
+  complaint+kind, kind+level index), cluster root-cause review flag columns and
+  `policy_autonomy` evaluation cursors; reversible downgrade and ORM parity verified.
+- `app/domain/risk.py`: transparent code-only formulas with every component stored in
+  `factors_json`: `sla_breach = 0.5*min(age_days/sla_days,1) + 0.3*load_percentile +
+  0.2*category_past_breach_rate`; `recurrence = 0.7*min(resolved_same_category_locality_90d/3,1)
+  + 0.3` when reopened; levels high >=0.70, medium >=0.40, low otherwise; overdue open
+  complaints always high. No trained model or accuracy claim.
+- Risk recomputed on status transitions/reopen (`app/domain/routing.py`), hourly SLA
+  worker (`workers.compute_sla_risk`), nightly recurrence worker
+  (`workers.compute_recurrence_risk`), with schedules in `celery_config.py`. High
+  before-due SLA risk enqueues one outbox alert per complaint+kind+SLA window to
+  department officers (`notification.sla_breach_risk`, staff template ids only, never
+  raw text). High recurrence sets `root_cause_review_flagged` on affected clusters and
+  appends an audited system event once.
+- Autonomy movement in `app/domain/autonomy.py`: evaluates matching department/category
+  review decisions since the last cursor on the active policy snapshot; approved counts
+  as accepted, edited/overridden do not; >=20 decisions promotes one level at >=90%
+  acceptance or demotes one level below 75% (floor 0, never above ceiling, sensitive
+  ceiling 0 stays 0); at most one step per run; records old/new level, counts, rate,
+  movement rule and rule id in the audit chain. Nightly worker
+  `workers.evaluate_autonomy`; deterministic CLI path `python -m app.cli
+  evaluate-autonomy`; reruns with no new decisions are idempotent.
+- Promise Ledger admin/export: `GET /v1/admin/promises` (`READ_AUDIT`) with `broken`,
+  `complaint_id`, `kind`, `status`, `limit`/`offset` filters, masked-only text
+  (`text_masked`, raw text never returned), `status`, `due_at`, `superseded_by` chain
+  link. Daily worker `workers.export_promise_ledger` writes each complaint's latest
+  chain head hash, global digest, counts and timestamp to `PROMISE_LEDGER_EXPORT_PATH`
+  (unset = disabled no-op; one file per UTC day, rerun same day skipped; audit event
+  carries date/count/hash/file name only, no secrets or raw text).
+- Staff risk exposure: new/updated department-scoped staff complaint list/detail
+  (`GET /v1/staff/complaints`, `GET /v1/staff/complaints/{id}`) and search/similar
+  results expose only `risk_level`/`risk_score`; cluster list/detail and assistant
+  cluster summary include max member risk and review flag. Citizen/public views and
+  sealed/sensitive text remain unchanged.
+- Tests: `tests/test_risk.py` (formulas/boundaries, overdue high, status/reopen
+  recompute, worker idempotency, before-due officer alert, cluster flag + audit,
+  department isolation, no citizen or sealed leakage), `tests/test_autonomy_movement.py`
+  (promote/demote thresholds, edited/overridden rejected, floor/ceiling/zero ceiling,
+  one step/run, idempotent rerun, audit rows, <20 kept for next run),
+  `tests/test_admin_promises.py` (permission scope, filters, masked list,
+  superseded_by, export content/idempotency/day files/no raw text). Updated
+  `tests/test_workers.py` beat/task/topic sets, `tests/test_models.py` table list and
+  `.env.example`. Verified: `uv run ruff check .`, `uv run ruff format --check .`,
+  `uv run mypy app`, and targeted suites `test_admin_promises.py`, `test_risk.py`,
+  `test_autonomy_movement.py`, `test_clusters.py`, `test_migrations.py`,
+  `test_workers.py`, `test_worker_tasks.py` (107 passed). Re-ran affected
+  promise/routing/review/staff/config/model tests after test expectation updates.
+
+
+## Phase 7 Slice C: closure verifier + Fix Watcher (spec 14.5) (2026-12-31)
+
+- Migration `0025_closure_fix_watch.py` + ORM models in `app/db/models/closure.py`
+  and `Complaint.resolution_note_enc`/`resolution_note_key_id`: `closure_verifications`
+  (one idempotent result per complaint/attempt, structured reasons JSON), 
+  `confirmation_reminders` (one per complaint/stage) and `fix_watch_links` (one link
+  per repeat complaint/earlier closed case). Reversible downgrade and ORM/migration
+  parity verified by `tests/test_migrations.py`.
+- `app/domain/closure.py`: resolution notes are masked then encrypted in the complaint
+  row (`FieldCipher`, context `complaints.resolution_note:<id>`), never returned raw.
+  `verify_closure` checks the note exists and that configured
+  `CLOSURE_EVIDENCE_REQUIRED_CATEGORIES` have non-rejected evidence; the optional fast
+  model on route `verifier` checks every complaint point is answered. Model
+  uncertainty, invalid output or provider failure creates an idempotent open review
+  item (`rule=closure_verification_failed`) with reason codes/IDs only and never
+  changes complaint status. Sealed complaints skip the model; prompts are masked and
+  untrusted text is wrapped. Synthetic imported history is exempt from the no-note
+  check so existing history transition flows keep working.
+- Staff transition wiring (`app/api/staff_complaints.py`): `TransitionIn` accepts an
+  optional `resolution_note` (falls back to existing `reason` for compatibility),
+  stores the masked/encrypted note, records only presence + HMAC in the status event,
+  and invokes the verifier without blocking or changing status. Staff complaint detail
+  exposes department-scoped `linked_earlier_cases` (IDs, public ID, status, closed_at).
+- Confirmation reminders: `send_confirmation_reminders` runs hourly via
+  `workers.send_confirmation_reminders` / `confirmation-reminders-hourly` beat. After
+  configurable `CONFIRMATION_REMINDER_DAYS` (default 3 and 7) it queues one outbox
+  message per complaint/stage (`notification.confirmation_reminder`, IDs/stage only),
+  skips complaints with a citizen reply since resolution, appends one audit event, and
+  never closes or changes status. Localized en/mr/hi discreet templates added.
+- Fix Watcher: `app/domain/fix_watcher.py` links a new complaint to the most recent
+  earlier closed complaint with the same category and locality within configurable
+  `FIX_WATCHER_WINDOW_DAYS` (default 30) at submission. It is idempotent per complaint,
+  leaves the new complaint's ID/status/text/timeline/promises intact, writes one
+  `fix_watch_linked` audit event, queues `notification.fix_watch_recurrence` to the
+  assigned active officer (falling back to active officers in the complaint's
+  department only), and raises recurrence risk to high with Fix Watcher factors in
+  `risk_scores.factors_json`. Staff detail shows the earlier case.
+- Config/env: `.env.example` adds `CLOSURE_EVIDENCE_REQUIRED_CATEGORIES`,
+  `CONFIRMATION_REMINDER_DAYS` and `FIX_WATCHER_WINDOW_DAYS`; `Settings` validates CSV
+  lists and the env-example test stays exact.
+- Tests: new `tests/test_closure_verifier.py` (note/evidence checks, rejected evidence,
+  idempotent review item without status change, uncertainty/model failure/invalid
+  output, sealed masking, no raw note/text in audit/review/notifications, reminder
+  due stages/idempotency/no auto-close/citizen reply skip/localized template) and
+  `tests/test_fix_watcher.py` (matching/window/category/locality filters, idempotent
+  link/audit/outbox, identity/timeline/promise preservation, recurrence risk raise,
+  assigned-officer notification + department fallback + dedupe, staff detail scope and
+  department isolation). Updated `tests/test_workers.py` topics/tasks/beat sets and
+  `tests/test_models.py` table list.
+- Validation: `uv run ruff check .` (clean), `uv run ruff format --check .` (249 files
+  formatted), `uv run mypy app` (140 files clean), target suites
+  `tests/test_closure_verifier.py tests/test_fix_watcher.py tests/test_clusters.py
+  tests/test_risk.py tests/test_promises.py tests/test_workers.py
+  tests/test_migrations.py -q` -> 85 passed, 2 skipped (pre-existing `test_promises`
+  pure tests skip when `DATABASE_URL` is unset); `tests/test_migrations.py -q`
+  -> 6 passed. Also re-ran affected submit/worker/complaint/staff/admin/ext3/config/
+  model suites: `tests/test_submit.py tests/test_worker_tasks.py
+  tests/test_complaints_api.py tests/test_staff_transition.py
+  tests/test_admin_ingest.py tests/test_ext3_tasks.py tests/test_config.py
+  tests/test_models.py -q` -> 117 passed.
+
+## Phase 7 Slice D: sealed reveal + staff citizen reply (spec 5.8, 12.2) (2026-12-31)
+
+- Migration `0026_sealed_reveal.py` + ORM `StaffUser.can_reveal_sealed` and
+  `app/db/models/sealed.py` `sealed_access` (access_id, complaint_id, staff_id,
+  masked reason, scope text|identity, status pending_approval|active|denied|expired,
+  optional second_approver_id/approved_at, created_at, expires_at) with check
+  constraints and indexes; reversible downgrade and ORM/migration parity verified
+  by `tests/test_migrations.py`.
+- `POST /v1/staff/complaints/{id}/reveal` (`REQUEST_REVEAL`, officer/admin,
+  department-scoped with 404 outside scope, `can_reveal_sealed` required, step-up
+  required, reason 5-500 chars, extra fields forbidden): text reveal decrypts
+  `complaints.text_original_enc` with the existing `FieldCipher` context and returns
+  `access_id`, `text`, `expires_at` (15 minutes) once; the plaintext is never stored,
+  cached, logged, traced, sent to an LLM, put in outbox, or placed in audit detail.
+  Every grant is a `sealed_access` row and one `sealed_reveal` audit event with
+  `access_id`, IDs, scope/status and a keyed HMAC of the masked reason only.
+  Staff detail/list/queue/search/assistant responses stay sealed-safe.
+- Identity dual control: `"identity": true` on reveal creates a `pending_approval`
+  grant and returns only `access_id`/status/expiry. A distinct admin
+  (`POST /v1/staff/sealed-access/{access_id}/approve`, admin role, reveal flag,
+  step-up, not the requester, pending and unexpired) records `second_approver_id`
+  and `approved_at`, resets the 15-minute TTL from approval, returns the private
+  handle once, and appends a `sealed_identity_approved` audit event with IDs and
+  reason HMACs only. Expired pending requests are marked `expired`; re-approval,
+  self-approval, non-admin approval and reuse are refused.
+- `POST /v1/staff/complaints/{id}/reply` (`REPLY_TO_CITIZEN`, officer/admin,
+  department-scoped with 404 outside scope, idempotency via existing `claim` on
+  `staff.reply` + body hash, message 1-2000 chars, closed/rejected conflict):
+  masks the message, stores only the masked body in the `staff_reply` event with
+  a body HMAC in detail, and enqueues one `notification.staff_reply` outbox row
+  containing complaint_id/event_id only. The outbox handler uses localized en/mr/hi
+  citizen templates and switches to discreet templates when the complaint requests
+  discreet messages; notification bodies never contain the reply or complaint text.
+  Citizen timeline keeps the existing label-only behaviour with localized
+  "Reply from department" labels in en/mr/hi.
+- Tests: new `tests/test_reveal.py` (text reveal response/TTL, encrypted at rest,
+  masked reason and HMAC-only audit chain, no log/outbox/notification leakage,
+  permissions, department 404, flag, step-up, reason/extra validation, non-sealed
+  conflict, admin scope, identity approval/self-approval/non-admin/expiry/audit),
+  new `tests/test_staff_reply.py` (masking, audit chain, outbox payload IDs only,
+  localized/discreet delivery, citizen timeline label, idempotent replay and
+  payload mismatch, permissions/scope/state/validation) and new
+  `tests/test_permissions.py` (reveal/reply matrix). Updated `tests/test_models.py`
+  (`sealed_access` table/columns) and `tests/test_workers.py` (topic classification
+  and template coverage).
+- Validation: `uv run ruff check .` clean, `uv run ruff format --check .` clean
+  (254 files), `uv run mypy app` clean (141 files); targeted suites
+  `tests/test_reveal.py tests/test_staff_reply.py tests/test_permissions.py
+  tests/test_auth_permissions.py tests/test_staff_transition.py
+  tests/test_complaints_api.py tests/test_workers.py tests/test_worker_tasks.py
+  tests/test_models.py tests/test_migrations.py tests/test_review_decision.py
+  tests/test_config.py tests/test_masking.py tests/test_assistant_staff_tools.py -q`
+  -> 202 passed, 21 skipped (pre-existing environment-gated skips; all Slice D
+  tests ran and passed).
+
+## Phase 7 Slice E: admin staff lifecycle + admin audit (spec 5.1-5.14, 16.3) (2026-12-31)
+
+- Migration `0027_staff_role_requests.py` revises `0026`: adds `staff_role_requests`
+  (`request_id`, `target_staff_id`, `requested_by`, `requested_role`,
+  `requested_active`, `status`, `second_approver_id`, timestamps) with check
+  constraints for role/status, distinct non-self approver, no self-request and
+  admin-only activation requests, plus target/status and status/expiry indexes.
+  ORM parity added in `app/db/models/identity.py` (`StaffRoleRequest`, exported from
+  `app/db/models/__init__.py`); downgrade drops indexes/table. `tests/test_models.py`
+  updated for the new table.
+- Admin staff API (`app/api/admin_staff.py`):
+  - `GET /v1/admin/staff` (`MANAGE_STAFF`, step-up via permission matrix): role,
+    department and active filters; stable cursor pagination (`limit`/`cursor`);
+    decrypts stored email with `FieldCipher` and the staff email context, never
+    returns hashes, encrypted blobs, tokens or session data.
+  - `PATCH /v1/admin/staff/{staff_id}` (`MANAGE_STAFF`, step-up): role,
+    `department_ids`, `active`, `can_reveal_sealed` and existing `is_triage`
+    behaviour/tests preserved. Role/department/activation/reveal changes are audited
+    on the existing hash chain with IDs/flags only. Active sessions are revoked on
+    deactivation, role change, removal of a department privilege, and removal of
+    sealed-reveal permission; revocation tombstones are written to the session cache.
+  - Last active admin protection in code (`LAST_ADMIN` conflict) and existing DB
+    trigger `ck_staff_users_last_admin` retained.
+  - Dual control when more than one active admin exists: admin grants/removals and
+    admin activation changes create a pending `staff_role_requests` row and return
+    202 with `role_request_id`; `GET /v1/admin/staff/role-requests` lists requests;
+    `POST /v1/admin/staff/role-requests/{id}/approve` requires a distinct active
+    admin with recent step-up, refuses requester self-approval, is idempotent for the
+    same approver, expires requests after 24 hours (marking them `expired`), and
+    applies role/activation changes with audit, admin email and session revocation.
+  - Admin email notifications: new `notification.staff_role_changed` and
+    `notification.staff_activation_changed` outbox topics and templates. Payloads
+    contain `staff_id`/`actor_id` only; the outbox handler emails all active admins
+    with the staff ID reference only (no email/name/reason/session data).
+- Admin audit API (`app/api/admin_audit.py`, mounted in `app/main.py`):
+  - `GET /v1/admin/audit` (`READ_AUDIT`, admin-only): filters for actor,
+    actor type, action, complaint ID/public ID, `date_from`/`date_to`, cursor
+    pagination; returns safe audit projection only. Raw `reason` column and unsafe
+    detail keys (reason/text/body/email/phone/name/token/secret/sealed/raw/etc.) are
+    stripped; HMAC/hash fields and ID/code fields are retained.
+  - `POST /v1/admin/audit/verify` (`READ_AUDIT`, admin-only): verifies the system and
+    per-complaint hash chains with `chain_is_intact`/`event_hash`, returns
+    `intact`, chain/event counts and non-sensitive break details (`complaint_id`,
+    `event_id`, `code`).
+- Tests: new `tests/test_admin_staff.py` (list filters/pagination/email safety,
+  permission/step-up, department/reveal changes, audit and session revocation,
+  dual-control grant/self-approval/idempotency/expiry, admin deactivation dual
+  control, last-admin code + DB trigger, admin email notifications IDs only) and
+  `tests/test_admin_audit.py` (admin scope, filters, cursor/date pagination, unsafe
+  field stripping, chain verification and forged-break reporting). Updated
+  `tests/test_workers.py` topic/template sets.
+- Validation: `uv run ruff check .` clean; `uv run ruff format --check .` clean
+  (258 files); `uv run mypy app` clean (142 files). Required suite
+  `tests/test_admin_staff.py tests/test_admin_audit.py tests/test_auth_permissions.py
+  tests/test_invitations.py tests/test_invitations_api.py tests/test_admin_triage.py
+  tests/test_admin_guard.py tests/test_models.py tests/test_migrations.py
+  tests/test_workers.py -q` -> 105 passed, 4 skipped (pre-existing environment-gated
+  skips; all Slice E tests ran). Broader affected suite `test_auth_api.py
+  test_auth_sessions.py test_auth_otp.py test_auth_crypto.py test_auth_delivery.py
+  test_auth_rate_limit.py test_cli_triage.py test_admin_promises.py
+  test_admin_ingest.py test_reveal.py test_staff_reply.py test_staff_transition.py
+  test_complaints_api.py test_config.py test_audit.py test_permissions.py
+  test_review_decision.py test_worker_tasks.py -q` -> 168 passed, 30 skipped
+  (pre-existing environment-gated skips). Not run: live LLM/search tests and other
+  out-of-scope suites.
+- Next Phase 7 gaps: remaining admin reference-data CRUD (categories/departments),
+  knowledge document upload/reindex/jobs, cache purge, usage/equity/eval/traces
+  endpoints and live provider/evaluation coverage.
+
+## Phase 7 Slice F: admin reference CRUD + ops/usage/equity/eval/trace (spec 12.2, 13, 14.7, 16.3, 17.2) (2026-12-31)
+
+- Migration `0028_eval_tables.py` revises `0027`: adds `eval_cases`, `eval_runs` and
+  `eval_results` matching `doc/schema.sql` (case text/expected category/sensitivity/tag,
+  run metrics JSON, per-case predicted category/sensitivity/correct/latency/trace), with
+  reversible downgrade. ORM models added in `app/db/models/eval.py` and exported from
+  `app/db/models/__init__.py`; `tests/test_models.py` table/column parity updated.
+- Admin reference API (`app/api/admin_reference.py`, mounted in `app/main.py`):
+  - `GET/PUT /v1/admin/departments` and `GET/PUT /v1/admin/categories`, all admin-only
+    (`READ_AUDIT` for reads, `WRITE_REFERENCE` plus fresh step-up for writes).
+  - PUT accepts a single object, a bare list, or `{"items": [...]}`; validates IDs,
+    lengths, SLA bounds, extra fields, duplicate IDs, responsible-department FK and
+    rejects sensitive categories with auto-resolution enabled. Validation errors are
+    safe RFC 9457 responses.
+  - Writes audit `departments_updated`/`categories_updated` on the existing hash chain
+    with created/updated counts and IDs only (no names, emails or contact values), commit,
+    and invalidate the reference cache using the active policy version. Public
+    `/v1/reference/*` endpoints and policy snapshot tables remain unchanged.
+- Admin ops API (`app/api/admin_ops.py`, mounted in `app/main.py`):
+  - `POST /v1/admin/cache/purge` (admin + step-up via `WRITE_REFERENCE`): accepts
+    `target`/`scope`/`kind`/`cache` body aliases or query `scope`, normalizes
+    all/semantic/retrieval (including `_cache` forms), calls `purge_search_caches` with
+    target-specific patterns, invalidates the reference cache, audits `cache_purged`
+    with target/count only, and swallows cache outages with a warning log returning a
+    safe zero-count response.
+  - `GET /v1/admin/usage` (admin): aggregate calls/tokens/cost from `LLMUsage` for
+    1-90 days, grouped by route/model/actor role, plus current budget mode/counters from
+    the existing `BudgetManager.status()` (`BudgetStatus` added in `app/llm/budgets.py`
+    and exported). No actor IDs, prompts, messages or complaint data.
+  - `GET /v1/admin/equity` (admin): aggregate complaint counts, resolution counts/rate
+    and average resolution hours by language, input mode and locality, plus eval
+    cases/correct/accuracy overall and per language. No raw complaint text or case text.
+  - `POST/GET /v1/admin/eval/runs` and `GET /v1/admin/eval/runs/{run_id}` (admin):
+    POST requires `Idempotency-Key`, counts matching cases (tag/limit), creates a queued
+    `eval_runs` row, audits `eval_run_created`, returns 202, and enqueues
+    `workers.run_eval` best-effort; replay returns the stored response without
+    re-enqueueing, differing body returns conflict. Worker/domain runner in
+    `app/domain/eval.py` masks case text, deterministically matches current category
+    IDs/names, upserts `eval_results`, stores safe metrics, audits
+    `eval_run_completed` as system actor, and is idempotent once completed. Responses
+    include status/counters/results but never raw case text.
+  - `GET /v1/admin/traces/{trace_id}` (admin): returns masked metadata and links only:
+    LLM usage metadata without actor IDs, safe-filtered complaint events via
+    `_safe_detail` (extended to strip prompt/completion/instruction/transcript keys),
+    complaint ID/public ID links, and optional Langfuse trace URL from settings. Never
+    returns raw/sealed complaint text, prompts, tokens, contact details or PII; missing
+    traces return 404.
+- Worker/config/reuse: `workers.run_eval` task and `enqueue_eval` added to
+  `app/workers/tasks.py` (low-priority queue) and registered task tests updated in
+  `tests/test_workers.py`; `purge_search_caches(settings, patterns=...)` extended in
+  `app/domain/search/cache.py`. Existing permissions/step-up helpers, audit chain,
+  idempotency `claim`, settings, Redis clients and `LLMUsage` records reused; no new
+  permissions or hardcoded model IDs/secrets added.
+- Tests: new `tests/test_admin_ops.py` covering admin/officer/citizen permissions,
+  missing/stale step-up, reference CRUD/validation/audit/cache invalidation/public
+  fallback, cache purge target normalization/audit/outage safety, usage aggregation/no
+  actor or prompt leakage, equity aggregation by language/mode/locality and eval
+  accuracy/no raw text, eval create/replay/conflict/idempotency/worker execution/status,
+  trace masking/no leakage/404, and safe validation errors. Updated
+  `tests/test_models.py` and `tests/test_workers.py`.
+- Validation: `uv run ruff check .` clean; `uv run ruff format --check .` clean
+  (264 files); `uv run mypy app` clean (146 files). Required suite
+  `tests/test_admin_ops.py tests/test_models.py tests/test_migrations.py
+  tests/test_workers.py tests/test_permissions.py tests/test_auth_permissions.py
+  tests/test_admin_audit.py tests/test_admin_staff.py -q` -> 101 passed. Affected
+  reference/policy/knowledge/ingest/config/worker suite
+  `tests/test_demo.py tests/test_ext1_policy.py tests/test_reference_api.py
+  tests/test_ingest.py tests/test_admin_ingest.py tests/test_config.py
+  tests/test_worker_tasks.py tests/test_search_chunking.py tests/test_search_pipeline.py
+  tests/test_assistant_rag.py -q` -> 136 passed, 1 deselected. An extra full
+  `uv run pytest -q` run reached 1354 passed, 59 skipped, 13 deselected, 25 failed;
+  all 25 failures are pre-existing shared-container order pollution from
+  `tests/test_clusters.py` committing PolicyVersion/categories/departments without
+  cleanup before `test_demo.py`, `test_ext1_policy.py` and `test_reference_api.py`
+  (those files pass in the affected invocation above); no Slice F test failed.
+- Not run / remaining gaps: live provider/search tests (opt-in environment-gated) and
+  other out-of-scope suites; admin knowledge document upload/list/delete/reindex/jobs
+  endpoints remain; Ext5 (silent citizens/resume/retry, `tests/test_ext5_silent.py`)
+  and Ext6 (recurring hotspots/root causes, `tests/test_ext6_hotspots.py`) remain
+  unimplemented; live provider evaluation coverage still to follow.

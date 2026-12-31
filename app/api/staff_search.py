@@ -16,6 +16,7 @@ from app.api.errors import AppError, ErrorCode
 from app.api.staff_complaints import get_db
 from app.auth.permissions import Permission, department_scope
 from app.auth.sessions import Principal
+from app.domain.risk import risk_for_complaints
 from app.domain.search.aliases import search_category_aliases
 from app.domain.search.retrieval import (
     ComplaintHit,
@@ -41,6 +42,8 @@ class ComplaintSearchItem(BaseModel):
     language: str
     sensitive: bool
     masked_snippet: str | None
+    risk_level: str | None = None
+    risk_score: float | None = None
 
 
 class ComplaintSearchOut(BaseModel):
@@ -84,7 +87,9 @@ def _decode_cursor(cursor: str | None) -> int:
     return value
 
 
-def _item(hit: ComplaintHit) -> ComplaintSearchItem:
+def _item(hit: ComplaintHit, risk: object | None = None) -> ComplaintSearchItem:
+    risk_level = getattr(risk, "level", None)
+    risk_score = getattr(risk, "score", None)
     return ComplaintSearchItem(
         public_id=hit.public_id,
         status=hit.status,
@@ -97,6 +102,8 @@ def _item(hit: ComplaintHit) -> ComplaintSearchItem:
         language=hit.language,
         sensitive=hit.sensitive,
         masked_snippet=hit.masked_snippet,
+        risk_level=risk_level,
+        risk_score=risk_score,
     )
 
 
@@ -134,9 +141,11 @@ async def staff_search_complaints(
         limit=limit + 1,
         offset=offset,
     )
+    page = hits[:limit]
+    risks = await risk_for_complaints(db, [hit.complaint_id for hit in page])
     next_cursor = _encode_cursor(offset + limit) if len(hits) > limit else None
     return ComplaintSearchOut(
-        items=[_item(hit) for hit in hits[:limit]],
+        items=[_item(hit, risks.get(hit.complaint_id)) for hit in page],
         next_cursor=next_cursor,
     )
 
@@ -161,9 +170,10 @@ async def staff_similar_complaints(
         scope=scope,
         limit=limit,
     )
+    risks = await risk_for_complaints(db, [hit.complaint_id for hit in hits])
     matches = [
         SimilarComplaintItem(
-            **_item(hit).model_dump(),
+            **_item(hit, risks.get(hit.complaint_id)).model_dump(),
             similarity=round(hit.similarity, 4),
             resolved_in_days=(
                 max(0, (hit.resolved_at - hit.filed_at).days)

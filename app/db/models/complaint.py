@@ -128,6 +128,9 @@ class Complaint(Base):
     filed_at: Mapped[datetime] = mapped_column(TIMESTAMP, server_default=func.now())
     resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
     closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    # Resolution note is stored encrypted (and masked before encryption), never raw.
+    resolution_note_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
+    resolution_note_key_id: Mapped[str | None] = mapped_column(Text)
     reopened_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     data_origin: Mapped[str] = mapped_column(Text, server_default=text("'live'"))
     policy_version_id: Mapped[str | None] = mapped_column(
