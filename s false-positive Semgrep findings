@@ -1,0 +1,11 @@
+[35mapp/domain/search/pipeline.py[m[36m:[m[32m187[m[36m:[m            # [1;31mnosemgrep[m: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+[35mapp/domain/search/pipeline.py[m[36m-[m[32m188[m[36m-[m            text("DELETE FROM knowledge_chunks WHERE document_id = :document_id"),
+[36m--[m
+[35mapp/domain/search/pipeline.py[m[36m:[m[32m194[m[36m:[m                # [1;31mnosemgrep[m: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+[35mapp/domain/search/pipeline.py[m[36m-[m[32m195[m[36m-[m                text("UPDATE knowledge_chunks SET active = false WHERE document_id = :document_id"),
+[36m--[m
+[35mapp/domain/search/pipeline.py[m[36m:[m[32m199[m[36m:[m                # [1;31mnosemgrep[m: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+[35mapp/domain/search/pipeline.py[m[36m-[m[32m200[m[36m-[m                text(
+[36m--[m
+[35mapp/domain/search/pipeline.py[m[36m:[m[32m207[m[36m:[m                # [1;31mnosemgrep[m: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
+[35mapp/domain/search/pipeline.py[m[36m-[m[32m208[m[36m-[m                text("UPDATE knowledge_documents SET superseded_by = :new_id WHERE id = :old_id"),

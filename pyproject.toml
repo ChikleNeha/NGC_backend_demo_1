@@ -89,3 +89,7 @@ markers = [
     "integration: opt-in integration tests that require a model backend (moondream/llava/qwen)",
 ]
 asyncio_mode = "auto"
+
+
+[tool.vercel]
+entrypoint = "asgi:app"
