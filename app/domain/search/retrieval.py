@@ -154,7 +154,7 @@ async def search_knowledge(
         rows = await db.execute(
             text(
                 (
-                    "SELECT c.chunk_id FROM knowledge_chunks c "
+                    "SELECT c.chunk_id FROM knowledge_chunks c "  # nosec B608
                     "JOIN knowledge_documents d ON d.id = c.document_id "
                     "WHERE c.active AND d.state = 'indexed' AND c.acl = ANY(:acls) "
                     "AND (CAST(:language AS text) IS NULL "
