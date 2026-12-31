@@ -29,22 +29,21 @@ async def search_category_aliases(
     if not query:
         return []
     config = _ts_config(language, query)
-    conditions = [
-        "(a.tsv @@ plainto_tsquery(CAST(:ts_config AS regconfig), :query)"
-        " OR similarity(a.alias, :query) >= 0.15)"
-    ]
-    params: dict[str, object] = {"ts_config": config, "query": query, "limit": limit}
-    if language:
-        conditions.append("a.language = :language")
-        params["language"] = language
+    params: dict[str, object] = {
+        "ts_config": config,
+        "query": query,
+        "language": language or None,
+        "limit": limit,
+    }
     rows = await db.execute(
         text(
-            # dynamic WHERE is built only from fixed clauses; values are bound
-            "SELECT a.category_id, a.alias, a.language, "  # noqa: S608  # nosec B608
+            "SELECT a.category_id, a.alias, a.language, "
             "GREATEST(ts_rank_cd(a.tsv, plainto_tsquery(CAST(:ts_config AS regconfig), :query)), "
             " similarity(a.alias, :query)) AS score "
             "FROM category_aliases a "
-            f"WHERE {' AND '.join(conditions)} "
+            "WHERE (a.tsv @@ plainto_tsquery(CAST(:ts_config AS regconfig), :query)"
+            " OR similarity(a.alias, :query) >= 0.15) "
+            "AND (CAST(:language AS text) IS NULL OR a.language = CAST(:language AS text)) "
             "ORDER BY score DESC, a.alias_id "
             "LIMIT :limit"
         ),

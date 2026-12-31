@@ -130,19 +130,13 @@ async def search_knowledge(
     allowed_acl = ("public",) if acl_scope != "staff" else ("public", "staff")
     config = _ts_config(language, query)
 
-    base_conditions = [
-        "c.active",
-        "d.state = 'indexed'",
-        "c.acl = ANY(:acls)",
-    ]
-    params: dict[str, Any] = {"acls": list(allowed_acl), "query": query, "ts_config": config}
-    if language:
-        base_conditions.append("c.language = :language")
-        params["language"] = language
-    if doc_types:
-        base_conditions.append("d.doc_type = ANY(:doc_types)")
-        params["doc_types"] = list(doc_types)
-    where_sql = " AND ".join(base_conditions)
+    params: dict[str, Any] = {
+        "acls": list(allowed_acl),
+        "query": query,
+        "ts_config": config,
+        "language": language or None,
+        "doc_types": list(doc_types) if doc_types else None,
+    }
 
     dense_ids: list[str] = []
     lexical_ids: list[str] = []
@@ -159,12 +153,18 @@ async def search_knowledge(
         }
         rows = await db.execute(
             text(
-                # WHERE uses fixed clauses and bound values; dimension is a constant
-                "SELECT c.chunk_id FROM knowledge_chunks c "  # noqa: S608  # nosec B608
-                "JOIN knowledge_documents d ON d.id = c.document_id "
-                f"WHERE {where_sql} AND c.embedding IS NOT NULL "
-                f"ORDER BY c.embedding <=> CAST(:query_vector AS halfvec({EMBEDDING_DIM})) "
-                "LIMIT :limit"
+                (
+                    "SELECT c.chunk_id FROM knowledge_chunks c "
+                    "JOIN knowledge_documents d ON d.id = c.document_id "
+                    "WHERE c.active AND d.state = 'indexed' AND c.acl = ANY(:acls) "
+                    "AND (CAST(:language AS text) IS NULL "
+                    " OR c.language = CAST(:language AS text)) "
+                    "AND (CAST(:doc_types AS text[]) IS NULL "
+                    " OR d.doc_type = ANY(CAST(:doc_types AS text[]))) "
+                    "AND c.embedding IS NOT NULL "
+                    "ORDER BY c.embedding <=> CAST(:query_vector AS halfvec(__DIM__)) "
+                    "LIMIT :limit"
+                ).replace("__DIM__", str(EMBEDDING_DIM))
             ),
             params_dense,
         )
@@ -172,14 +172,17 @@ async def search_knowledge(
 
     lexical_rows = await db.execute(
         text(
-            # WHERE uses fixed clauses and bound values
-            "SELECT c.chunk_id, "  # noqa: S608  # nosec B608
+            "SELECT c.chunk_id, "
             "GREATEST("
             " ts_rank_cd(c.tsv, plainto_tsquery(CAST(:ts_config AS regconfig), :query)), "
             " similarity(c.text, :query)"
             ") AS score "
             "FROM knowledge_chunks c JOIN knowledge_documents d ON d.id = c.document_id "
-            f"WHERE {where_sql} AND ("
+            "WHERE c.active AND d.state = 'indexed' AND c.acl = ANY(:acls) "
+            "AND (CAST(:language AS text) IS NULL OR c.language = CAST(:language AS text)) "
+            "AND (CAST(:doc_types AS text[]) IS NULL "
+            " OR d.doc_type = ANY(CAST(:doc_types AS text[]))) "
+            "AND ("
             " c.tsv @@ plainto_tsquery(CAST(:ts_config AS regconfig), :query) "
             " OR similarity(c.text, :query) >= 0.05) "
             "ORDER BY score DESC "
@@ -332,7 +335,10 @@ async def search_complaints(
     if vector is not None:
         from sqlalchemy import text
 
-        await db.execute(text(f"SET LOCAL hnsw.ef_search = {DEFAULT_EF_SEARCH}"))
+        await db.execute(
+            text("SELECT set_config('hnsw.ef_search', :ef_search, true)"),
+            {"ef_search": str(DEFAULT_EF_SEARCH)},
+        )
         qvec = cast(bindparam("qvec"), HalfVector())
         distance = Complaint.embedding.op("<=>")(qvec)
         rows = (
