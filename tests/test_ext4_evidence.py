@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageFilter
 
+from app.config import Settings
+from app.domain import evidence
 from app.domain.evidence import (
     EvidenceError,
     Flag,
@@ -21,6 +23,12 @@ from app.domain.evidence import (
     summary_for,
     verdict_for,
 )
+
+
+@pytest.fixture(autouse=True)
+def _default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests independent of a local .env file (CI has none)."""
+    monkeypatch.setattr(evidence, "get_settings", lambda: Settings.model_construct())
 
 
 def _textured(seed: int = 1, size: tuple[int, int] = (320, 240)) -> bytes:

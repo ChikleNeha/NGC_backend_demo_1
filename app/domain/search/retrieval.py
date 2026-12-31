@@ -148,15 +148,23 @@ async def search_knowledge(
     lexical_ids: list[str] = []
     vector = await _embed_query(query, embed_fn=embed_fn, query_vector=query_vector)
     if vector is not None:
-        await db.execute(text(f"SET LOCAL hnsw.ef_search = {int(ef_search)}"))
-        params_dense = {**params, "query_vector": vector_literal(vector)}
+        await db.execute(
+            text("SELECT set_config('hnsw.ef_search', :ef_search, true)"),
+            {"ef_search": str(max(1, int(ef_search)))},
+        )
+        params_dense = {
+            **params,
+            "query_vector": vector_literal(vector),
+            "limit": CANDIDATE_LIMIT,
+        }
         rows = await db.execute(
             text(
-                "SELECT c.chunk_id FROM knowledge_chunks c "  # noqa: S608
+                # WHERE uses fixed clauses and bound values; dimension is a constant
+                "SELECT c.chunk_id FROM knowledge_chunks c "  # noqa: S608  # nosec B608
                 "JOIN knowledge_documents d ON d.id = c.document_id "
                 f"WHERE {where_sql} AND c.embedding IS NOT NULL "
                 f"ORDER BY c.embedding <=> CAST(:query_vector AS halfvec({EMBEDDING_DIM})) "
-                f"LIMIT {CANDIDATE_LIMIT}"
+                "LIMIT :limit"
             ),
             params_dense,
         )
@@ -164,7 +172,8 @@ async def search_knowledge(
 
     lexical_rows = await db.execute(
         text(
-            "SELECT c.chunk_id, "  # noqa: S608
+            # WHERE uses fixed clauses and bound values
+            "SELECT c.chunk_id, "  # noqa: S608  # nosec B608
             "GREATEST("
             " ts_rank_cd(c.tsv, plainto_tsquery(CAST(:ts_config AS regconfig), :query)), "
             " similarity(c.text, :query)"
@@ -174,9 +183,9 @@ async def search_knowledge(
             " c.tsv @@ plainto_tsquery(CAST(:ts_config AS regconfig), :query) "
             " OR similarity(c.text, :query) >= 0.05) "
             "ORDER BY score DESC "
-            f"LIMIT {CANDIDATE_LIMIT}"
+            "LIMIT :limit"
         ),
-        params,
+        {**params, "limit": CANDIDATE_LIMIT},
     )
     lexical_ids = [str(row[0]) for row in lexical_rows]
 

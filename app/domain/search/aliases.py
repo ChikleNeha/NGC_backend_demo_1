@@ -39,7 +39,8 @@ async def search_category_aliases(
         params["language"] = language
     rows = await db.execute(
         text(
-            "SELECT a.category_id, a.alias, a.language, "  # noqa: S608
+            # dynamic WHERE is built only from fixed clauses; values are bound
+            "SELECT a.category_id, a.alias, a.language, "  # noqa: S608  # nosec B608
             "GREATEST(ts_rank_cd(a.tsv, plainto_tsquery(CAST(:ts_config AS regconfig), :query)), "
             " similarity(a.alias, :query)) AS score "
             "FROM category_aliases a "

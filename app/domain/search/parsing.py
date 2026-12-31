@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from html.parser import HTMLParser
 from io import BytesIO
 from typing import ClassVar
-from xml.etree import ElementTree
+from xml.etree import ElementTree  # nosec B405 - DOCX XML is parsed without DTD or entities
 
 from app.domain.search.chunking import Section
 
@@ -169,7 +169,8 @@ def _docx_heading_level(style: str | None) -> int:
 def parse_docx(data: bytes, default_language: str = "en") -> list[Section]:
     with zipfile.ZipFile(BytesIO(data)) as archive:
         document = archive.read("word/document.xml")
-    root = ElementTree.fromstring(document)  # noqa: S314 (OOXML from an uploaded file)
+    # stdlib parser does not resolve external entities; uploads are size capped
+    root = ElementTree.fromstring(document)  # noqa: S314  # nosec B314
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
     sections: list[Section] = []
     stack: list[tuple[int, str]] = []

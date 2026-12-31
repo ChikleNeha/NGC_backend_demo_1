@@ -150,7 +150,8 @@ async def _embed_missing(
             vectors[content_hash] = literal
             await db.execute(
                 text(
-                    "INSERT INTO embedding_cache (content_hash, model, dim, vector) "  # noqa: S608
+                    # EMBEDDING_DIM is a code constant; values are bound
+                    "INSERT INTO embedding_cache (content_hash, model, dim, vector) "  # noqa: S608  # nosec B608
                     f"VALUES (:hash, :model, :dim, CAST(:vector AS halfvec({EMBEDDING_DIM}))) "
                     "ON CONFLICT (content_hash, model, dim) DO NOTHING"
                 ),
@@ -206,7 +207,8 @@ async def _index_chunks(
             vector = vectors.get(chunk.content_hash)
             await db.execute(
                 text(
-                    "INSERT INTO knowledge_chunks "  # noqa: S608
+                    # EMBEDDING_DIM is a code constant; values are bound
+                    "INSERT INTO knowledge_chunks "  # noqa: S608  # nosec B608
                     "(chunk_id, document_id, document_version, position, heading_path, text, "
                     " token_count, language, content_hash, embedding, acl, active) "
                     "VALUES (:chunk_id, :document_id, :document_version, :position, "
@@ -353,7 +355,8 @@ async def run_document_pipeline(
                 if content_hash in vectors:
                     await db.execute(
                         text(
-                            "INSERT INTO embedding_cache (content_hash, model, dim, vector) "  # noqa: S608
+                            # EMBEDDING_DIM is a code constant; values are bound
+                            "INSERT INTO embedding_cache (content_hash, model, dim, vector) "  # noqa: S608  # nosec B608
                             "VALUES (:hash, :model, :dim, "
                             f"CAST(:vector AS halfvec({EMBEDDING_DIM}))) "
                             "ON CONFLICT (content_hash, model, dim) DO NOTHING"
@@ -464,7 +467,8 @@ async def recompute_complaint_embedding(
     vector = vector_literal(_validate_vector(result.vectors[0]))
     await db.execute(
         text(
-            f"UPDATE complaints SET embedding = CAST(:vector AS halfvec({EMBEDDING_DIM})), "  # noqa: S608
+            # EMBEDDING_DIM is a code constant; values are bound
+            f"UPDATE complaints SET embedding = CAST(:vector AS halfvec({EMBEDDING_DIM})), "  # noqa: S608  # nosec B608
             "embedding_hash = :hash, embedding_model = :model WHERE complaint_id = "
             ":complaint_id"
         ),

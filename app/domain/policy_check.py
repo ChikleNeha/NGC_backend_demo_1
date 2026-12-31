@@ -247,7 +247,8 @@ def check_policy_cases(
     if normalized_mode != "both":
         rows = [row for row in rows if row["state"].strip().upper() == normalized_mode]
     if sample_count is not None and sample_count < len(rows):
-        rng = random.Random(seed_value)  # noqa: S311 - local reproducible sampling only
+        # local reproducible sampling only, not for security decisions
+        rng = random.Random(seed_value)  # noqa: S311  # nosec B311
         selected_indices = sorted(rng.sample(range(len(rows)), sample_count))
         rows = [rows[index] for index in selected_indices]
 
