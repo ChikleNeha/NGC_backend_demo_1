@@ -15,11 +15,13 @@ from app.domain.autonomy import evaluate_autonomy_movements
 from app.domain.closure import send_confirmation_reminders
 from app.domain.escalation import check_escalations
 from app.domain.eval import run_eval
+from app.domain.hotspots import detect_recurrence, group_incidents
 from app.domain.promises import export_promise_ledger
 from app.domain.retention import purge_expired
 from app.domain.risk import compute_all_recurrence_risk, compute_all_sla_risk
 from app.domain.search.cache import purge_search_caches
 from app.domain.search.pipeline import mark_failed, run_document_pipeline
+from app.domain.silent import check_reply_reminders
 from app.domain.watchtower import check_promises
 from app.workers.celery_app import celery_app, publish_outbox_row
 from app.workers.outbox import (
@@ -40,6 +42,8 @@ TASK_RISK_RECURRENCE = "workers.compute_recurrence_risk"
 TASK_AUTONOMY_MOVEMENT = "workers.evaluate_autonomy"
 TASK_PROMISE_EXPORT = "workers.export_promise_ledger"
 TASK_CONFIRMATION_REMINDERS = "workers.send_confirmation_reminders"
+TASK_CHECK_REMINDERS = "workers.check_reminders"
+TASK_DETECT_HOTSPOTS = "workers.detect_hotspots"
 TASK_RUN_EVAL = "workers.run_eval"
 
 type Work[T] = Callable[[async_sessionmaker[AsyncSession]], Awaitable[T]]
@@ -102,9 +106,11 @@ async def _escalations() -> dict[str, int]:
 
 
 async def _retention() -> dict[str, int]:
+    settings = get_settings()
+
     async def work(factory: async_sessionmaker[AsyncSession]) -> dict[str, int]:
         async with factory.begin() as db:
-            report = await purge_expired(db)
+            report = await purge_expired(db, settings=settings)
         return {
             "idempotency_deleted": report.idempotency_deleted,
             "drafts_deleted": report.drafts_deleted,
@@ -157,6 +163,38 @@ async def _confirmation_reminders() -> dict[str, int]:
         return {
             "scheduled": report.scheduled,
             "already_present": report.already_present,
+        }
+
+    return await _with_factory(work)
+
+
+async def _check_reminders() -> dict[str, int]:
+    settings = get_settings()
+
+    async def work(factory: async_sessionmaker[AsyncSession]) -> dict[str, int]:
+        async with factory.begin() as db:
+            report = await check_reply_reminders(db, settings=settings)
+        return {
+            "sent": report.sent,
+            "cancelled": report.cancelled,
+            "urgent_flagged": report.urgent_flagged,
+        }
+
+    return await _with_factory(work)
+
+
+async def _detect_hotspots() -> dict[str, int]:
+    settings = get_settings()
+
+    async def work(factory: async_sessionmaker[AsyncSession]) -> dict[str, int]:
+        async with factory.begin() as db:
+            grouped = await group_incidents(db, settings=settings)
+            recurrent = await detect_recurrence(db, settings=settings)
+        return {
+            "incidents_created": grouped.incidents_created,
+            "complaints_grouped": grouped.complaints_grouped,
+            "incidents_resolved": grouped.incidents_resolved,
+            "proposals_created": recurrent.proposals_created,
         }
 
     return await _with_factory(work)
@@ -267,6 +305,16 @@ def export_promise_ledger_task() -> dict[str, int | str | bool | None]:
 @celery_app.task(name=TASK_CONFIRMATION_REMINDERS, **RETRY)  # type: ignore[untyped-decorator]
 def send_confirmation_reminders_task() -> dict[str, int]:
     return asyncio.run(_confirmation_reminders())
+
+
+@celery_app.task(name=TASK_CHECK_REMINDERS, **RETRY)  # type: ignore[untyped-decorator]
+def check_reminders_task() -> dict[str, int]:
+    return asyncio.run(_check_reminders())
+
+
+@celery_app.task(name=TASK_DETECT_HOTSPOTS, **RETRY)  # type: ignore[untyped-decorator]
+def detect_hotspots_task() -> dict[str, int]:
+    return asyncio.run(_detect_hotspots())
 
 
 @celery_app.task(name=TASK_RUN_EVAL, **RETRY)  # type: ignore[untyped-decorator]

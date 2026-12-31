@@ -107,12 +107,12 @@ async def test_anonymous_token_is_stored_hashed(db: Sessions) -> None:
     assert (await load(db, session_id)).anon_token_hash == token_hash(token)
 
 
-async def test_new_session_expires_in_24_hours(db: Sessions) -> None:
+async def test_new_session_expires_in_30_days(db: Sessions) -> None:
     before = datetime.now(UTC)
     session_id, _ = await start(db)
     after = datetime.now(UTC)
 
-    assert timedelta(hours=24) == DRAFT_TTL
+    assert timedelta(days=30) == DRAFT_TTL
     expires_at = (await load(db, session_id)).expires_at
     assert before + DRAFT_TTL <= expires_at <= after + DRAFT_TTL
 

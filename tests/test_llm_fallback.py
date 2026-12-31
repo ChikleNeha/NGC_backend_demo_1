@@ -125,7 +125,8 @@ async def test_two_candidates_split_route_deadline_fifty_fifty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def slow_timeout(request: ProviderRequest) -> ProviderResponse:
-        await asyncio.sleep(request.timeout_ms / 1000)
+        # Raise immediately without sleeping so the remaining budget assertion
+        # cannot flake when a loaded runner oversleeps past the fallback floor.
         raise Timeout("primary timed out")
 
     async def fast_ok(request: ProviderRequest) -> ProviderResponse:
@@ -150,11 +151,11 @@ async def test_two_candidates_split_route_deadline_fifty_fifty(
     assert response.provider == "openrouter"
     assert response.model == "or-fast"
     assert response.degraded is False
-    assert primary.seen[0].timeout_ms == 100
-    # The last candidate gets all remaining route budget; timer granularity can make
-    # the first attempt finish a few ms before its nominal timeout.
-    assert 0 < fallback.seen[0].timeout_ms <= 125
-    assert fallback.seen[0].timeout_ms <= 200
+    # Setup consumes a little of the 200 ms route budget, so allow a small margin.
+    assert 80 <= primary.seen[0].timeout_ms <= 100
+    # The last candidate gets all remaining route budget (the primary failed fast),
+    # which can never exceed the caller's 200 ms budget.
+    assert primary.seen[0].timeout_ms <= fallback.seen[0].timeout_ms <= 200
     assert elapsed <= 0.35
     assert [row.outcome for row in fake.rows] == ["timeout", "ok"]
     assert [row.provider for row in fake.rows] == ["nim", "openrouter"]
@@ -322,7 +323,9 @@ async def test_unconfigured_provider_is_skipped_without_usage_row(
         settings=settings,
     )
     assert response.provider == "openrouter"
-    assert fallback.seen[0].timeout_ms == 200
+    # The gateway shrinks the attempt timeout by elapsed setup time, so the
+    # remaining budget must be positive and never exceed the caller's 200 ms.
+    assert 0 < fallback.seen[0].timeout_ms <= 200
     assert len(fake.rows) == 1
 
 

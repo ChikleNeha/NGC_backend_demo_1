@@ -166,6 +166,27 @@ async def _run(args: argparse.Namespace) -> str:
                 f"demoted {autonomy_report.demoted}; "
                 f"unchanged {autonomy_report.unchanged}."
             )
+        if args.command == "seed-eval":
+            from app.db.models import Category
+            from app.domain.eval_cases import seed_eval_cases
+
+            async with factory.begin() as db:
+                categories = list(await db.scalars(select(Category)))
+                written = await seed_eval_cases(db, categories)
+            return f"Eval cases seeded: {written}."
+        if args.command == "hotspots":
+            from app.domain.hotspots import detect_recurrence, group_incidents
+
+            async with factory.begin() as db:
+                grouped = await group_incidents(db, settings=settings)
+                recurrent = await detect_recurrence(db, settings=settings)
+            return (
+                "Hotspots detected: "
+                f"incidents created {grouped.incidents_created}; "
+                f"complaints grouped {grouped.complaints_grouped}; "
+                f"incidents resolved {grouped.incidents_resolved}; "
+                f"proposals created {recurrent.proposals_created}."
+            )
         if args.command in ("seed", "reset"):
             cipher = FieldCipher.from_settings(settings)
             datasets = Path(args.datasets) if args.datasets else DEFAULT_DATASETS
@@ -208,6 +229,8 @@ def main() -> None:
     reset = commands.add_parser("reset")
     reset.add_argument("--datasets", default=str(DEFAULT_DATASETS))
     commands.add_parser("evaluate-autonomy")
+    commands.add_parser("hotspots")
+    commands.add_parser("seed-eval")
     check = commands.add_parser("policy-check")
     check.add_argument("--version-dir", required=True)
     check.add_argument("--cases", required=True)

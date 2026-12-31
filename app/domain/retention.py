@@ -1,7 +1,8 @@
-"""Retention purge (spec 20.3): expired idempotency keys and abandoned intake drafts.
+"""Retention purge (spec 20.3, Ext5): expired idempotency keys and abandoned intake drafts.
 
-Idempotency rows live 24 hours. Unsubmitted (open) intake drafts are deleted 7 days
-after they were created, not after their 24 hour expiry. Submitted sessions are kept.
+Idempotency rows live 24 hours. Unsubmitted (open) intake drafts are deleted once they
+are older than DRAFT_TTL_DAYS (default 30 days) from creation. Submitted sessions are
+kept.
 """
 
 from dataclasses import dataclass
@@ -12,10 +13,11 @@ from sqlalchemy import delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import Settings
 from app.db.models import IdempotencyKey, IntakeSession
+from app.domain.intake import draft_ttl
 
 IDEMPOTENCY_TTL = timedelta(hours=24)
-DRAFT_RETENTION = timedelta(days=7)
 
 
 @dataclass(frozen=True)
@@ -24,9 +26,15 @@ class RetentionReport:
     drafts_deleted: int = 0
 
 
-async def purge_expired(db: AsyncSession, *, now: datetime | None = None) -> RetentionReport:
+async def purge_expired(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+    settings: Settings | None = None,
+) -> RetentionReport:
     """Delete rows past retention. Caller commits. Running twice deletes nothing more."""
     moment = (now or datetime.now(UTC)).astimezone(UTC)
+    retention = draft_ttl(settings)
     keys = cast(
         CursorResult[Any],
         await db.execute(
@@ -38,7 +46,7 @@ async def purge_expired(db: AsyncSession, *, now: datetime | None = None) -> Ret
         await db.execute(
             delete(IntakeSession).where(
                 IntakeSession.status == "open",
-                IntakeSession.created_at <= moment - DRAFT_RETENTION,
+                IntakeSession.created_at <= moment - retention,
             )
         ),
     )

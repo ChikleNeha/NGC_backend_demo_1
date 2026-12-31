@@ -14,6 +14,7 @@ WATCHTOWER_SECONDS = 300.0
 ESCALATION_SECONDS = 300.0
 RISK_SLA_SECONDS = 3600.0
 CONFIRMATION_REMINDER_SECONDS = 3600.0
+REPLY_REMINDER_SECONDS = 300.0
 
 broker_url = get_settings().redis_broker_url.get_secret_value()
 result_backend = None
@@ -90,6 +91,16 @@ beat_schedule = {
     "confirmation-reminders-hourly": {
         "task": "workers.send_confirmation_reminders",
         "schedule": CONFIRMATION_REMINDER_SECONDS,
+        "options": {"queue": "default"},
+    },
+    "reply-reminders": {
+        "task": "workers.check_reminders",
+        "schedule": REPLY_REMINDER_SECONDS,
+        "options": {"queue": "default"},
+    },
+    "hotspot-detection-nightly": {
+        "task": "workers.detect_hotspots",
+        "schedule": crontab(hour=4, minute=0),
         "options": {"queue": "default"},
     },
     "promise-ledger-export-daily": {

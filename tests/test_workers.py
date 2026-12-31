@@ -53,6 +53,8 @@ WRITTEN_TOPICS = {
     "admin_alert.promise_broken",
     "notification.sla_breach_risk",
     "notification.confirmation_reminder",
+    "notification.reply_reminder",
+    "admin_alert.silent_citizen_urgent",
     "notification.fix_watch_recurrence",
     "notification.staff_reply",
     "notification.staff_role_changed",
@@ -222,6 +224,8 @@ def test_every_written_topic_has_an_explicit_classification() -> None:
         "admin_alert.outbox_dead",
         "notification.sla_breach_risk",
         "notification.confirmation_reminder",
+        "notification.reply_reminder",
+        "admin_alert.silent_citizen_urgent",
         "notification.fix_watch_recurrence",
         "notification.staff_reply",
         "notification.staff_role_changed",
@@ -233,6 +237,7 @@ def test_every_written_topic_has_an_explicit_classification() -> None:
         "notification.promise_broken",
         "notification.information_request",
         "notification.confirmation_reminder",
+        "notification.reply_reminder",
         "notification.staff_reply",
     }
 
@@ -304,6 +309,8 @@ def test_beat_schedule_matches_spec() -> None:
         "autonomy-dial-nightly",
         "promise-ledger-export-daily",
         "confirmation-reminders-hourly",
+        "reply-reminders",
+        "hotspot-detection-nightly",
     }
     assert schedule["outbox-sweeper"]["task"] == "workers.sweep_outbox"
     assert schedule["outbox-sweeper"]["schedule"] == 10.0
@@ -329,6 +336,8 @@ def test_worker_tasks_are_registered_with_retries() -> None:
         "workers.evaluate_autonomy",
         "workers.export_promise_ledger",
         "workers.send_confirmation_reminders",
+        "workers.check_reminders",
+        "workers.detect_hotspots",
         "workers.run_eval",
     }
     assert registered <= set(celery_app.tasks)

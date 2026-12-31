@@ -159,7 +159,7 @@ async def test_anonymous_start_returns_token_and_replays(client: AsyncClient, db
         assert row is not None
         assert row.anon_token_hash == token_hash(first["intake_token"])
         assert row.citizen_id is None
-        expected = datetime.now(UTC) + timedelta(hours=24)
+        expected = datetime.now(UTC) + timedelta(days=30)
         assert abs((row.expires_at - expected).total_seconds()) < 5
 
 

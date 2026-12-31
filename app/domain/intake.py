@@ -17,6 +17,7 @@ from app.config import Settings
 from app.db.models.complaint import IntakeSession
 from app.db.models.policy import PolicyCategory, PolicyVersion
 from app.db.models.reference import Category
+from app.domain.clock import business_now
 from app.domain.guard import guard_text
 from app.domain.masking import mask_text
 from app.domain.policy import (
@@ -29,9 +30,10 @@ from app.domain.policy import (
 )
 from app.domain.sensitivity import SEEN_KEY, Flags
 
-# Spec 8.1: a draft lasts until submit or expiry (24 hours). M6 purges abandoned
-# rows after 7 days (spec 20.3).
-DRAFT_TTL = timedelta(hours=24)
+# Ext5: drafts stay open for 30 days on the business clock; retention purges
+# abandoned drafts using the same configured setting.
+DEFAULT_DRAFT_TTL_DAYS = 30
+DRAFT_TTL = timedelta(days=DEFAULT_DRAFT_TTL_DAYS)
 IST = timedelta(hours=5, minutes=30)
 MAX_DESCRIPTION = 4000
 
@@ -69,8 +71,23 @@ def _context(session_id: str) -> str:
     return f"intake_sessions.description:{session_id}"
 
 
+def draft_ttl_days(settings: Settings | None) -> int:
+    if settings is None:
+        return DEFAULT_DRAFT_TTL_DAYS
+    return max(1, int(settings.draft_ttl_days))
+
+
+def draft_ttl(settings: Settings | None) -> timedelta:
+    return timedelta(days=draft_ttl_days(settings))
+
+
 async def start_session(
-    db: AsyncSession, *, language: str, filed_for_other: bool, citizen_id: str | None
+    db: AsyncSession,
+    *,
+    language: str,
+    filed_for_other: bool,
+    citizen_id: str | None,
+    settings: Settings | None = None,
 ) -> tuple[IntakeSession, str | None]:
     """Return the session and, for anonymous callers only, its secret token."""
     token = None if citizen_id else new_token()
@@ -82,7 +99,7 @@ async def start_session(
         filed_for_other=int(filed_for_other),
         draft_json={},
         status="open",
-        expires_at=datetime.now(UTC) + DRAFT_TTL,
+        expires_at=await business_now(db) + draft_ttl(settings),
     )
     db.add(session)
     await db.flush()
@@ -122,7 +139,7 @@ async def open_session(
 
     if session.status == "submitted":
         raise AppError(ErrorCode.CONFLICT, "This complaint has already been submitted.")
-    if session.status != "open" or session.expires_at <= datetime.now(UTC):
+    if session.status != "open" or session.expires_at <= await business_now(db):
         raise AppError(ErrorCode.NOT_FOUND)
     return session
 

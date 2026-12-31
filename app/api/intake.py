@@ -21,7 +21,7 @@ from app.domain.intake import (
     start_session,
     update_draft,
 )
-from app.domain.submit import SubmitIn, SubmitOut, submit_complaint
+from app.domain.submit import SubmitIn, SubmitOut, replayed_submission, submit_complaint
 
 router = APIRouter(prefix="/v1/intake", tags=["intake"])
 INTAKE_HEADER = "X-Intake-Token"
@@ -92,6 +92,7 @@ async def start_intake(
         language=body.language,
         filed_for_other=body.filed_for_other,
         citizen_id=principal.subject_id if principal else None,
+        settings=auth.settings,
     )
     view = await build_draft_view(db, intake, _cipher(auth))
     out = StartOut(
@@ -106,6 +107,30 @@ async def start_intake(
         evidence_mode=view.evidence_mode,
     )
     return await entry.finish(201, out)
+
+
+@router.get("/sessions/{session_id}", response_model=DraftOut)
+async def resume_intake(
+    session_id: str,
+    request: Request,
+    response: Response,
+    principal: OptionalPrincipal,
+    db: Db,
+    auth: Auth,
+) -> DraftOut:
+    """Resume a draft for its signed-in owner or with the matching anonymous token."""
+    if principal is not None:
+        check(principal, Permission.FILE_COMPLAINT)
+    intake = await open_session(
+        db,
+        session_id,
+        citizen_id=principal.subject_id if principal else None,
+        token=_token(request),
+    )
+    view = await build_draft_view(db, intake, _cipher(auth))
+    await db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return _draft_out(view)
 
 
 @router.patch("/sessions/{session_id}", response_model=DraftOut)
@@ -147,6 +172,17 @@ async def submit_intake(
     entry = await claim(db, request, auth.settings, principal, "intake.submit", body)
     if entry.replay is not None:
         return entry.replay
+
+    # Permanent retry safety: a previously stored client submission returns its
+    # original complaint even after the 24h Idempotency-Key row was purged.
+    if body.client_submission_id:
+        replay = await replayed_submission(
+            db,
+            citizen_id=principal.subject_id,
+            client_submission_id=body.client_submission_id,
+        )
+        if replay is not None:
+            return await entry.finish(200, replay)
 
     # One transaction from claim to finish: a refusal rolls the key back.
     decision = await auth.limiter.hit([(SUBMIT_RULE, principal.subject_id)])

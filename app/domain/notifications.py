@@ -41,6 +41,8 @@ TOPIC_TASK_LOOP_OWNER = "notification.task_loop_owner"
 TOPIC_ADMIN_TASK_LOOP_SENIOR = "admin_alert.task_loop_senior_missing"
 TOPIC_OUTBOX_DEAD = "admin_alert.outbox_dead"
 TOPIC_CONFIRMATION_REMINDER = "notification.confirmation_reminder"
+TOPIC_REPLY_REMINDER = "notification.reply_reminder"
+TOPIC_ADMIN_SILENT_URGENT = "admin_alert.silent_citizen_urgent"
 TOPIC_FIX_WATCH_RECURRENCE = "notification.fix_watch_recurrence"
 TOPIC_STAFF_REPLY = "notification.staff_reply"
 TOPIC_STAFF_ROLE_CHANGED = "notification.staff_role_changed"
@@ -71,6 +73,11 @@ CITIZEN_TEMPLATES: dict[str, dict[str, str]] = {
         "en": "Is complaint {public_id} fixed? Sign in to confirm.",
         "mr": "तक्रार {public_id} दुरुस्त झाली आहे का? पुष्टी करण्यासाठी साइन इन करा.",
         "hi": "क्या शिकायत {public_id} ठीक हो गई? पुष्टि के लिए साइन इन करें।",
+    },
+    "reply_reminder": {
+        "en": "Reminder about complaint {public_id}: sign in to confirm if it is fixed.",
+        "mr": "तक्रार {public_id} बद्दल स्मरण: ती दुरुस्त झाली आहे का याची पुष्टी करण्यासाठी साइन इन करा.",
+        "hi": "शिकायत {public_id} के बारे में याद दिलाना: क्या वह ठीक हो गई है, पुष्टि के लिए साइन इन करें।",
     },
     "staff_reply": {
         "en": "The department replied to complaint {public_id}. Sign in to read it.",
@@ -129,6 +136,10 @@ STAFF_TEMPLATES: dict[str, str] = {
     TOPIC_FIX_WATCH_RECURRENCE: (
         "Recurrence risk: complaint {reference} matches an earlier closed complaint in the"
         " same category and locality. Sign in to review it."
+    ),
+    TOPIC_ADMIN_SILENT_URGENT: (
+        "Admin alert: complaint {reference} is still awaiting citizen confirmation and"
+        " needs human review. Sign in to review."
     ),
     TOPIC_TASK_LOOP_OWNER: (
         "A task on complaint {reference} was blocked from looping and assigned to you."
@@ -625,6 +636,8 @@ async def handle_outbox_topic(
         return await _notify_citizen(db, row, template_key="complaint_escalated", sender=adapter)
     if row.topic == TOPIC_CONFIRMATION_REMINDER:
         return await _notify_citizen(db, row, template_key="confirmation_reminder", sender=adapter)
+    if row.topic == TOPIC_REPLY_REMINDER:
+        return await _notify_citizen(db, row, template_key="reply_reminder", sender=adapter)
     if row.topic == TOPIC_STAFF_REPLY:
         return await _notify_citizen(db, row, template_key="staff_reply", sender=adapter)
     if row.topic in (TOPIC_STAFF_ROLE_CHANGED, TOPIC_STAFF_ACTIVATION_CHANGED):

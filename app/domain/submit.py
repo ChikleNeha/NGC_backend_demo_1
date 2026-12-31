@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.errors import AppError, ErrorCode
@@ -15,6 +15,7 @@ from app.db.models.complaint import Complaint, Promise
 from app.db.models.identity import Citizen
 from app.db.models.outbox import Outbox
 from app.db.models.reference import Category
+from app.db.models.silent import ClientSubmission
 from app.domain.fix_watcher import link_fix_watch
 from app.domain.guard import guard_text
 from app.domain.intake import build_draft_view, open_session, resolve_active_policy
@@ -32,12 +33,16 @@ Email = Annotated[
 ]
 
 
+ClientSubmissionId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:-]{8,64}$")]
+
+
 class SubmitIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     discreet_messages: bool = True
     filed_for_other: bool = False
     consent_confirmed: bool = False
     email: Email | None = None
+    client_submission_id: ClientSubmissionId | None = None
 
 
 class PromiseOut(BaseModel):
@@ -52,6 +57,7 @@ class SubmitOut(BaseModel):
     status: str
     promises: list[PromiseOut]
     notification_queued: bool
+    replayed: bool = False
 
 
 async def _new_public_id(db: AsyncSession) -> str:
@@ -64,6 +70,46 @@ async def _new_public_id(db: AsyncSession) -> str:
     raise AppError(ErrorCode.INTERNAL_ERROR)
 
 
+async def _submit_out(db: AsyncSession, complaint: Complaint, *, replayed: bool) -> SubmitOut:
+    promises = await db.scalars(
+        select(Promise).where(Promise.complaint_id == complaint.complaint_id).order_by(Promise.seq)
+    )
+    return SubmitOut(
+        public_id=complaint.public_id,
+        status=complaint.status,
+        promises=[
+            PromiseOut(kind=p.kind, text=p.text, due_at=p.due_at, status=p.status) for p in promises
+        ],
+        notification_queued=True,
+        replayed=replayed,
+    )
+
+
+async def replayed_submission(
+    db: AsyncSession, *, citizen_id: str, client_submission_id: str | None
+) -> SubmitOut | None:
+    """Return the earlier result for a client submission id, if one exists."""
+    if not client_submission_id:
+        return None
+    submission = await db.get(ClientSubmission, (citizen_id, client_submission_id))
+    if submission is None:
+        return None
+    complaint = await db.get(Complaint, submission.complaint_id)
+    if complaint is None:
+        return None
+    return await _submit_out(db, complaint, replayed=True)
+
+
+async def _lock_client_submission(
+    db: AsyncSession, citizen_id: str, client_submission_id: str
+) -> None:
+    """Serialize concurrent submits for one (citizen, client_submission_id)."""
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:a), hashtext(:b))"),
+        {"a": f"client_submission:{citizen_id}", "b": client_submission_id},
+    )
+
+
 async def submit_complaint(
     db: AsyncSession,
     session_id: str,
@@ -74,6 +120,13 @@ async def submit_complaint(
     cipher: FieldCipher,
     settings: Settings | None = None,
 ) -> SubmitOut:
+    if body.client_submission_id:
+        await _lock_client_submission(db, citizen_id, body.client_submission_id)
+        replay = await replayed_submission(
+            db, citizen_id=citizen_id, client_submission_id=body.client_submission_id
+        )
+        if replay is not None:
+            return replay
     session = await open_session(db, session_id, citizen_id=citizen_id, token=token)
     view = await build_draft_view(db, session, cipher)
     if view.missing_required or view.invalid_fields:
@@ -147,6 +200,15 @@ async def submit_complaint(
         citizen.email_enc, citizen.email_key_id = sealed.blob, sealed.key_id
 
     await db.flush()
+    if body.client_submission_id:
+        db.add(
+            ClientSubmission(
+                citizen_id=citizen_id,
+                client_submission_id=body.client_submission_id,
+                complaint_id=complaint_id,
+                created_at=now,
+            )
+        )
     if view.answers:
         await store_field_answers(
             db,
@@ -180,14 +242,4 @@ async def submit_complaint(
     )
     await db.flush()
 
-    promises = await db.scalars(
-        select(Promise).where(Promise.complaint_id == complaint_id).order_by(Promise.seq)
-    )
-    return SubmitOut(
-        public_id=complaint.public_id,
-        status=complaint.status,
-        promises=[
-            PromiseOut(kind=p.kind, text=p.text, due_at=p.due_at, status=p.status) for p in promises
-        ],
-        notification_queued=True,
-    )
+    return await _submit_out(db, complaint, replayed=False)

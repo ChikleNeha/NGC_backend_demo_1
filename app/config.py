@@ -130,6 +130,16 @@ class Settings(BaseSettings):
     confirmation_reminder_days: CsvList = ["3", "7"]
     fix_watcher_window_days: int = 30
 
+    # Silent citizens (Ext5 / A7)
+    draft_ttl_days: int = 30
+    reminder_days: CsvList = ["3", "7"]
+
+    # Recurring hotspots (Ext6 / A9)
+    hotspot_incident_window_days: int = 14
+    hotspot_recurrence_window_days: int = 180
+    hotspot_similarity_min: float = 0.35
+    hotspot_related_categories: CsvList = []
+
     # Knowledge document storage (local content-addressed fallback when S3 is absent)
     knowledge_storage_dir: str = "var/knowledge"
     # Daily promise ledger head hash export (disabled/noop when unset)
@@ -171,6 +181,8 @@ class Settings(BaseSettings):
         "otp_allowed_prefixes",
         "closure_evidence_required_categories",
         "confirmation_reminder_days",
+        "reminder_days",
+        "hotspot_related_categories",
         mode="before",
     )
     @classmethod

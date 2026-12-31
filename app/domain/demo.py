@@ -788,7 +788,9 @@ async def reset_demo(
             " notifications, outbox,"
             " intake_sessions, ingest_jobs, idempotency_keys,"
             " policy_versions, information_requests, field_answers,"
-            " escalation_events, escalation_assignments, automation_triggers CASCADE"
+            " escalation_events, escalation_assignments, automation_triggers,"
+            " client_submissions, reply_reminders, incidents, incident_complaints,"
+            " hotspot_proposals CASCADE"
         )
     )
     await db.execute(delete(StaffUser).where(StaffUser.synthetic_demo.is_(True)))

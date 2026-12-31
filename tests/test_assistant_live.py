@@ -17,6 +17,7 @@ from app.config import Settings
 from app.domain.assistant.chat import AssistantPlan
 from app.domain.assistant.context_builder import build_context
 from app.domain.assistant.tools import registry
+from app.llm.types import Timeout, Unavailable
 
 pytestmark = pytest.mark.live_llm
 
@@ -39,19 +40,31 @@ async def _plan(settings: Settings, provider: str, message: str) -> AssistantPla
         current_message=message,
         tool_specs=registry().for_role("citizen"),
     )
-    response = await llm.complete(
-        actor_id="live-assistant-test",
-        actor_role="citizen",
-        route="assistant_chat",
-        system=context.system,
-        messages=context.messages(),
-        response_schema=AssistantPlan,
-        prompt_version=context.prompt_version,
-        data_classification="synthetic",
-        db=cast(AsyncSession, FakeSession()),
-        provider_order=[provider],
-        settings=settings,
-    )
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = await llm.complete(
+                actor_id="live-assistant-test",
+                actor_role="citizen",
+                route="assistant_chat",
+                system=context.system,
+                messages=context.messages(),
+                response_schema=AssistantPlan,
+                prompt_version=context.prompt_version,
+                data_classification="synthetic",
+                db=cast(AsyncSession, FakeSession()),
+                provider_order=[provider],
+                settings=settings,
+                timeout_ms=30_000,
+            )
+            break
+        except (Timeout, Unavailable) as error:
+            # Live providers occasionally exceed the short production route budget.
+            last_error = error
+            if attempt == 2:
+                raise
+    else:
+        raise AssertionError(f"live provider failed: {last_error}")
     parsed = response.parsed
     if isinstance(parsed, AssistantPlan):
         return parsed

@@ -64,6 +64,18 @@ async def change_status(
     )
     from app.domain.risk import recompute_risk
 
+    # Ext5: reply reminders live exactly while awaiting citizen confirmation.
+    if target is Status.RESOLVED_PENDING_CONFIRMATION and previous != target.value:
+        from app.domain.silent import schedule_reply_reminders
+
+        await schedule_reply_reminders(db, complaint)
+    elif (
+        previous == Status.RESOLVED_PENDING_CONFIRMATION.value
+        and target is not Status.RESOLVED_PENDING_CONFIRMATION
+    ):
+        from app.domain.silent import cancel_reply_reminders
+
+        await cancel_reply_reminders(db, complaint.complaint_id)
     await recompute_risk(db, complaint)
 
 

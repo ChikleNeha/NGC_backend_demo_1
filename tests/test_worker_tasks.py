@@ -802,7 +802,7 @@ async def test_watchtower_breaks_only_what_is_due_and_then_the_next_one_later(db
 # Retention ---------------------------------------------------------------------------
 
 
-async def test_retention_purges_idempotency_after_24h_and_unsubmitted_drafts_7d_from_creation(
+async def test_retention_purges_idempotency_after_24h_and_unsubmitted_drafts_30d(
     db: Sessions,
 ) -> None:
     old_key, new_key = new_ulid(), new_ulid()
@@ -815,7 +815,7 @@ async def test_retention_purges_idempotency_after_24h_and_unsubmitted_drafts_7d_
                 language="en",
                 status=status,
                 created_at=created_at,
-                expires_at=created_at + timedelta(hours=24),
+                expires_at=created_at + timedelta(days=30),
             )
         )
 
@@ -838,12 +838,12 @@ async def test_retention_purges_idempotency_after_24h_and_unsubmitted_drafts_7d_
                 ),
             ]
         )
-        # 8 days old, still open: deleted (7 days after created_at, not after expires_at).
-        await intake("draft-old", "open", timedelta(days=8))
-        # 6 days old and expired yesterday, still within 7 days of creation: kept.
-        await intake("draft-expired-recent", "open", timedelta(days=6))
-        # Submitted 8 days ago: kept, it is no longer a draft.
-        await intake("submitted-old", "submitted", timedelta(days=8))
+        # 31 days old, still open: deleted (30 days after created_at, not after expires_at).
+        await intake("draft-old", "open", timedelta(days=31))
+        # 29 days old, within 30 days of creation: kept.
+        await intake("draft-expired-recent", "open", timedelta(days=29))
+        # Submitted 31 days ago: kept, it is no longer a draft.
+        await intake("submitted-old", "submitted", timedelta(days=31))
         # 1 day old: kept.
         await intake("draft-new", "open", timedelta(days=1))
         # Abandoned marker with an old timestamp: not an open draft, kept.

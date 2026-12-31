@@ -65,6 +65,11 @@ def test_only_expected_tables_are_registered() -> None:
         "eval_cases",
         "eval_runs",
         "eval_results",
+        "client_submissions",
+        "reply_reminders",
+        "incidents",
+        "incident_complaints",
+        "hotspot_proposals",
     }
 
 

@@ -611,7 +611,8 @@ async def _rag_answer(
             metadata={"conversation_id": conversation_id},
             settings=settings,
         )
-    except Exception:
+    except Exception as error:
+        _logger.warning("assistant.rag_generation_failed", error=type(error).__name__)
         return catalog_message("unavailable", language), ()
     parsed = response.parsed
     if not isinstance(parsed, GroundedAnswer):

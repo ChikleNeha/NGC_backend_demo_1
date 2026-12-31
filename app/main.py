@@ -30,6 +30,7 @@ from app.api import (
     staff_assistant,
     staff_clusters,
     staff_complaints,
+    staff_hotspots,
     staff_search,
     staff_work_orders,
 )
@@ -131,6 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(knowledge.router)
     app.include_router(staff_search.router)
     app.include_router(staff_clusters.router)
+    app.include_router(staff_hotspots.router)
     app.include_router(assistant.router)
     app.include_router(staff_assistant.router)
     return app

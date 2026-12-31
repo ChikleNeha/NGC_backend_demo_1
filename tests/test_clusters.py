@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api import admin_autonomy, staff_clusters
@@ -88,6 +88,20 @@ def bearer(token: str) -> dict[str, str]:
 
 def headers_for(token: str, key: str | None = None) -> dict[str, str]:
     return {**bearer(token), "Idempotency-Key": key or new_ulid()}
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup_cluster_rows(db: Sessions) -> AsyncIterator[None]:
+    """Remove seeded reference/policy rows so shared migrated databases stay isolated."""
+    yield
+    async with db.begin() as session:
+        await session.execute(
+            text(
+                "TRUNCATE policy_versions, categories, departments, complaints,"
+                " complaint_events, complaint_clusters, cluster_members, review_items,"
+                " automation_triggers CASCADE"
+            )
+        )
 
 
 @pytest.fixture
