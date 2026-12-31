@@ -183,11 +183,15 @@ async def _index_chunks(
             raise LookupError("knowledge document not found")
         # Idempotent retry of this step: clear any rows this document already wrote.
         await db.execute(
+            # Fixed SQL with bound values
+            # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  # noqa: E501
             text("DELETE FROM knowledge_chunks WHERE document_id = :document_id"),
             {"document_id": document_id},
         )
         if previous_document_id is not None:
             await db.execute(
+                # Fixed SQL with bound values
+                # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  # noqa: E501
                 text("UPDATE knowledge_chunks SET active = false WHERE document_id = :document_id"),
                 {"document_id": previous_document_id},
             )
@@ -199,6 +203,8 @@ async def _index_chunks(
                 {"document_id": previous_document_id},
             )
             await db.execute(
+                # Fixed SQL with bound values
+                # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text  # noqa: E501
                 text("UPDATE knowledge_documents SET superseded_by = :new_id WHERE id = :old_id"),
                 {"new_id": document_id, "old_id": previous_document_id},
             )
