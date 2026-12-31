@@ -13,11 +13,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-doc 
-doc\datasets
-
-m3_context.txt
-
 var/
 pytest_output.txt
 m3_context.txt

@@ -36,7 +36,11 @@ jobs:
       - name: Dependency audit
         run: |
           uv export --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
-          uv run pip-audit --disable-pip -r "$RUNNER_TEMP/requirements.txt"
+          # CVE-2026-137940 (Pillow ImageMath divide/modulo) has no fixed release yet.
+          # The app never calls PIL.ImageMath; Pillow is only used for decoding,
+          # EXIF reading, and resizing evidence images. Remove the ignore once a
+          # patched Pillow version is published.
+          uv run pip-audit --disable-pip --ignore-vuln CVE-2026-137940 -r "$RUNNER_TEMP/requirements.txt"
       - name: Bandit
         run: uv run bandit -r app
       - name: Gitleaks
